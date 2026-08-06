@@ -285,19 +285,38 @@ func (c *mcpGoClient) onConnectionLost(err error) {
 // subsequent GetOrCreateClient calls will establish a fresh connection.
 // Both SSE and HTTP Streamable transports use server-assigned sessions
 // (via Mcp-Session-Id header) that can expire or be invalidated.
-func (c *mcpGoClient) checkErrorAndDisconnectIfNeeded(err error) {
+// It returns true when a session-invalidation error was detected and the
+// client was disconnected (callers may safely retry read-only operations).
+func (c *mcpGoClient) checkErrorAndDisconnectIfNeeded(err error) bool {
 	var transportErr *transport.Error
 	if !errors.As(err, &transportErr) || transportErr.Err == nil {
-		return
+		return false
 	}
 	errMsg := transportErr.Err.Error()
 	// Known session invalidation errors from MCP servers:
 	//   - "Invalid session ID"  — server recognises the header but rejects the value
+	//   - "No valid session ID" — HTTP Streamable 400 after server restart (aicad bridge)
 	//   - "No active connection" — server has no record of the session at all
 	if strings.Contains(errMsg, "Invalid session ID") ||
+		strings.Contains(errMsg, "No valid session ID") ||
 		strings.Contains(errMsg, "No active connection") {
 		_ = c.Disconnect()
+		return true
 	}
+	return false
+}
+
+// reconnectAndInit re-establishes the transport session and performs the
+// initialize handshake. Used to self-heal read-only operations (ListTools /
+// ListResources) after a server restart invalidated the previous session.
+func (c *mcpGoClient) reconnectAndInit(ctx context.Context) error {
+	if err := c.Connect(ctx); err != nil {
+		return err
+	}
+	if _, err := c.Initialize(ctx); err != nil {
+		return err
+	}
+	return nil
 }
 
 // oauthCall runs one MCP operation with WeKnora-owned token lifecycle checks.
@@ -414,6 +433,14 @@ func (c *mcpGoClient) ListTools(ctx context.Context) ([]*types.MCPTool, error) {
 		return c.client.ListTools(ctx, req)
 	})
 	if err != nil {
+		if c.checkErrorAndDisconnectIfNeeded(err) && c.reconnectAndInit(ctx) == nil {
+			// 服务端重启导致会话失效：重连后重试一次（列表为只读，安全）
+			result, err = oauthCall(ctx, c, func() (*mcp.ListToolsResult, error) {
+				return c.client.ListTools(ctx, req)
+			})
+		}
+	}
+	if err != nil {
 		c.checkErrorAndDisconnectIfNeeded(err)
 		return nil, fmt.Errorf("failed to list tools: %w", err)
 	}
@@ -442,6 +469,13 @@ func (c *mcpGoClient) ListResources(ctx context.Context) ([]*types.MCPResource, 
 	result, err := oauthCall(ctx, c, func() (*mcp.ListResourcesResult, error) {
 		return c.client.ListResources(ctx, req)
 	})
+	if err != nil {
+		if c.checkErrorAndDisconnectIfNeeded(err) && c.reconnectAndInit(ctx) == nil {
+			result, err = oauthCall(ctx, c, func() (*mcp.ListResourcesResult, error) {
+				return c.client.ListResources(ctx, req)
+			})
+		}
+	}
 	if err != nil {
 		c.checkErrorAndDisconnectIfNeeded(err)
 		return nil, fmt.Errorf("failed to list resources: %w", err)
