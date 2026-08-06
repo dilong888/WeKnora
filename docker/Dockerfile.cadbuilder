@@ -1,0 +1,6 @@
+FROM docker.m.daocloud.io/library/golang:1.26-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential libsqlite3-dev git && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+ENV GOPROXY=https://goproxy.cn,direct GOSUMDB=off
+RUN go run cmd/download/duckdb/duckdb.go && make build-prod

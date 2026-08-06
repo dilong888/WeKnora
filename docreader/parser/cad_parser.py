@@ -1,0 +1,178 @@
+# -*- coding: utf-8 -*-
+"""CAD 图纸解析：DXF/DWG 渲染成 PNG，交给 Go 侧 VLM 识别。
+
+DXF 用 ezdxf + matplotlib 渲染；DWG 优先经 ODA File Converter 转 DXF
+（保真度最高），ODA 缺失或失败时回退 libredwg 的 dwg2dxf。
+两者都不可用时给出明确提示（建议另存 DXF），不让上游静默失败。
+"""
+import base64
+import io
+import logging
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+
+from docreader.models.document import Document
+from docreader.parser.base_parser import BaseParser
+
+logger = logging.getLogger(__name__)
+
+# ODA 每次转换都会起一个 Xvfb + ODA 进程（各 ~100-200MB），并发上传图纸时
+# 用信号量限流，避免 DS925+ 上瞬时进程数失控。
+# ponytail: 固定上限 2，若业务批量吞吐成为瓶颈再按 CPU/内存实测调大或改队列。
+_ODA_SEMAPHORE = threading.BoundedSemaphore(2)
+
+
+class CADParser(BaseParser):
+    """Render DXF/DWG drawings to a PNG so the Go-side VLM can read them."""
+
+    def parse_into_text(self, content: bytes) -> Document:
+        ext = (self.file_type or os.path.splitext(self.file_name)[1].lstrip(".")).lower()
+        if ext == "dwg":
+            png = self._dwg_to_png(content)
+        else:
+            png = self._dxf_to_png(content)
+        ref = f"images/{os.path.basename(self.file_name)}.png"
+        text = (
+            f"![{self.file_name}]({ref})\n\n"
+            "CAD 图纸已渲染为图片，请用视觉模型识别尺寸标注、材料、结构与数量。"
+        )
+        return Document(content=text, images={ref: base64.b64encode(png).decode()})
+
+    @staticmethod
+    def _dxf_to_png(content: bytes) -> bytes:
+        import ezdxf
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from ezdxf.addons.drawing import Frontend, RenderContext
+        from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
+        from ezdxf.addons.drawing.config import (
+            BackgroundPolicy,
+            ColorPolicy,
+            Configuration,
+        )
+
+        if content[:6].startswith(b"AC10"):
+            stream = io.BytesIO(content)  # 二进制 DXF
+        else:
+            # ODA/libredwg 输出的 DXF 是 CRLF 文本流；StringIO 保留 \r 会让
+            # 310 二进制值末尾多出 \r 变成奇长，ezdxf 报 Invalid binary data。
+            # readfile 走通用换行会转 LF，这里手动归一化保持一致。
+            stream = io.StringIO(
+                content.decode("utf-8", errors="replace").replace("\r\n", "\n")
+            )
+        doc = ezdxf.read(stream)
+        msp = doc.modelspace()
+        fig = plt.figure(figsize=(16, 12), dpi=150)
+        ax = fig.add_axes([0, 0, 1, 1])
+        ax.set_aspect("equal")
+        ax.axis("off")
+        ctx = RenderContext(doc)
+        # CAD 常声明 SimSun/SIMPLEX 等容器没有的字体，ezdxf 走自己的字体解析，
+        # 找不到就退回无中文字形的默认字体（中文成方块）。把全部文字样式
+        # 指到已注册的 CJK 字体 wqy-zenhei（容器装 fonts-wqy-zenhei）。
+        from ezdxf.fonts.font_face import FontFace
+
+        for _name in list(ctx.fonts):
+            ctx.fonts[_name] = FontFace(
+                family="WenQuanYi Zen Hei",
+                filename="wqy-zenhei.ttc",
+                style="Regular",
+                weight=400,
+            )
+        # 强制黑线白底：默认 ACI 7 会画成白线，白底上不可见导致渲染空白
+        cfg = Configuration(
+            color_policy=ColorPolicy.BLACK, background_policy=BackgroundPolicy.WHITE
+        )
+        Frontend(ctx, MatplotlibBackend(ax), config=cfg).draw_layout(msp, finalize=True)
+        ax.autoscale()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor="white", bbox_inches="tight", pad_inches=0.05)
+        plt.close(fig)
+        png = buf.getvalue()
+        if len(png) < 1000:
+            raise ValueError("DXF 渲染结果为空")
+        return png
+
+    @staticmethod
+    def _dwg_to_png(content: bytes) -> bytes:
+        dxf = CADParser._dwg_to_dxf(content)
+        if dxf is None:
+            raise ValueError(
+                "DWG 解析需要 ODA File Converter 或 libredwg-tools（dwg2dxf），"
+                "当前环境均不可用；请先另存为 DXF 再上传"
+            )
+        try:
+            return CADParser._dxf_to_png(dxf)
+        except Exception as exc:
+            raise ValueError(
+                "DWG 转换后的 DXF 无法解析（可能图纸结构损坏或转换器不支持的对象），"
+                f"请在设计软件中另存为 DXF 再上传。详情：{str(exc)[:160]}"
+            ) from exc
+
+    @staticmethod
+    def _dwg_to_dxf(content: bytes) -> bytes | None:
+        """优先 ODA File Converter，失败/缺失回退 libredwg。返回 DXF 字节或 None。"""
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "input.dwg")
+            with open(src, "wb") as f:
+                f.write(content)
+            oda = shutil.which("ODAFileConverter")
+            if oda:
+                with _ODA_SEMAPHORE:
+                    outdir = os.path.join(td, "oda_out")
+                    os.makedirs(outdir, exist_ok=True)
+                    # ODA 是 Qt 程序，无显示环境必须经 xvfb-run 才能启动
+                    xvfb = shutil.which("xvfb-run")
+                    cmd = (
+                        [xvfb, "-a", oda, td, outdir, "ACAD2018", "DXF", "0", "1"]
+                        if xvfb else
+                        [oda, td, outdir, "ACAD2018", "DXF", "0", "1"]
+                    )
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True, timeout=300,
+                    )
+                out = os.path.join(outdir, "input.dxf")
+                if proc.returncode == 0 and os.path.exists(out):
+                    with open(out, "rb") as f:
+                        # ODA 输出不要剥 310 块：实测剥离会破坏 BLOCK_RECORD
+                        # 结构（LEADER 错位）；二进制报错由 LF 归一化解决。
+                        return f.read()
+                logger.warning("ODA 转换失败(%s)，回退 libredwg：%s",
+                               proc.returncode, proc.stdout.decode(errors="replace")[-200:])
+            dwg2dxf = shutil.which("dwg2dxf")
+            if not dwg2dxf:
+                return None
+            out = os.path.join(td, "output.dxf")
+            proc = subprocess.run(
+                [dwg2dxf, "-o", out, src], capture_output=True, timeout=180
+            )
+            if proc.returncode != 0 or not os.path.exists(out):
+                logger.warning("dwg2dxf 转换失败(%s)：%s",
+                               proc.returncode, proc.stderr.decode(errors="replace")[:300])
+                return None
+            with open(out, "rb") as f:
+                dxf = f.read()
+            # libredwg 输出的 DXF 常含 310/311 二进制块（缩略图/代理数据），ezdxf 的
+            # ASCII 解析会报 "Invalid binary data"；识别不需要这些块，整对剥掉。
+            return CADParser._strip_binary_chunks(dxf)
+
+    @staticmethod
+    def _strip_binary_chunks(dxf: bytes) -> bytes:
+        text = dxf.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        out = []
+        i = 0
+        while i < len(lines):
+            code = lines[i].strip()
+            if code in ("310", "311", "312", "313") and i + 1 < len(lines):
+                i += 2
+                continue
+            out.append(lines[i])
+            i += 1
+        return "\n".join(out).encode("utf-8", errors="replace")

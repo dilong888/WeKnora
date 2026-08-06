@@ -8,6 +8,7 @@ import (
 
 	filesvc "github.com/Tencent/WeKnora/internal/application/service/file"
 	"github.com/Tencent/WeKnora/internal/logger"
+	chat "github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/google/uuid"
@@ -74,12 +75,23 @@ func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAtt
 
 	for i := range images {
 		img := &images[i]
-		if img.Data == "" {
-			continue
-		}
-		imgBytes, _, decErr := decodeDataURI(img.Data)
-		if decErr != nil {
-			logger.Warnf(ctx, "Failed to decode image %d for VLM analysis: %v", i, decErr)
+		var imgBytes []byte
+		if img.Data != "" {
+			b, _, decErr := decodeDataURI(img.Data)
+			if decErr != nil {
+				logger.Warnf(ctx, "Failed to decode image %d for VLM analysis: %v", i, decErr)
+				continue
+			}
+			imgBytes = b
+		} else if img.URL != "" {
+			// 附件渲染图（resource:// 等）走应用层解析器取字节，保证 CAD/文档渲染图也能进 VLM。
+			b, ok := chat.LocalImageResolver(img.URL)
+			if !ok || len(b) == 0 {
+				logger.Warnf(ctx, "Failed to resolve image URL %q for VLM analysis", img.URL)
+				continue
+			}
+			imgBytes = b
+		} else {
 			continue
 		}
 		prompt := buildImageAnalysisPrompt(userQuery)

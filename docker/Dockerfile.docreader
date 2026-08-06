@@ -109,6 +109,7 @@ RUN apt-get update && apt-get install -y \
     libsm6 \
     libreoffice \
     curl \
+    libredwg-tools \
     && rm -rf /var/lib/apt/lists/*
 
 # 安装 grpc_health_probe
