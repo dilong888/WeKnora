@@ -1,9 +1,12 @@
 package vlm
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -40,11 +43,26 @@ func vlmHTTPTimeout() time.Duration {
 
 // RemoteAPIVLM implements VLM via an OpenAI-compatible chat completions API.
 type RemoteAPIVLM struct {
-	modelName   string
-	modelID     string
-	client      *openai.Client
-	baseURL     string
-	temperature float32
+	modelName    string
+	modelID      string
+	client       *openai.Client
+	baseURL      string
+	temperature  float32
+	providerName provider.ProviderName
+	apiKey       string
+	httpClient   *http.Client
+}
+
+// thinkingVLMRequest 是带火山方舟 `thinking` 块的请求包装：Seed 2.1 系列
+// 默认开启深度思考（reasoning_effort=high），纯图片/扫描件提取会慢到分钟级，
+// 这里显式关掉，耗时可从 200s+ 降到 20s 左右。
+type thinkingVLMRequest struct {
+	openai.ChatCompletionRequest
+	Thinking *thinkingConfig `json:"thinking,omitempty"`
+}
+
+type thinkingConfig struct {
+	Type string `json:"type"`
 }
 
 // NewRemoteAPIVLM creates a remote-API backed VLM instance.
@@ -81,10 +99,9 @@ func NewRemoteAPIVLM(config *Config) (*RemoteAPIVLM, error) {
 
 	// 注入用户自定义 HTTP header（类似 OpenAI Python SDK 的 extra_headers）
 	if len(config.CustomHeaders) > 0 {
-		apiCfg.HTTPClient = secutils.WrapHTTPClientWithHeaders(httpClient, config.CustomHeaders)
-	} else {
-		apiCfg.HTTPClient = httpClient
+		httpClient = secutils.WrapHTTPClientWithHeaders(httpClient, config.CustomHeaders)
 	}
+	apiCfg.HTTPClient = httpClient
 
 	temp := defaultTemp
 	if config.Extra != nil {
@@ -98,11 +115,14 @@ func NewRemoteAPIVLM(config *Config) (*RemoteAPIVLM, error) {
 	}
 
 	return &RemoteAPIVLM{
-		modelName:   config.ModelName,
-		modelID:     config.ModelID,
-		client:      openai.NewClientWithConfig(apiCfg),
-		baseURL:     config.BaseURL,
-		temperature: temp,
+		modelName:    config.ModelName,
+		modelID:      config.ModelID,
+		client:       openai.NewClientWithConfig(apiCfg),
+		baseURL:      config.BaseURL,
+		temperature:  temp,
+		providerName: providerName,
+		apiKey:       config.APIKey,
+		httpClient:   httpClient,
 	}, nil
 }
 
@@ -151,6 +171,15 @@ func (v *RemoteAPIVLM) Predict(ctx context.Context, imgBytesList [][]byte, promp
 	logger.Infof(ctx, "[VLM] Calling OpenAI-compatible API, model=%s, baseURL=%s, numImages=%d, totalImageSize=%d",
 		v.modelName, v.baseURL, len(imgBytesList), totalImageSize)
 
+	// 火山 Seed 2.1 默认 deep thinking=high；图片理解/OCR 走显式关闭，需要深度推理时再放开。
+	if v.providerName == provider.ProviderVolcengine {
+		thinkingReq := thinkingVLMRequest{
+			ChatCompletionRequest: req,
+			Thinking:              &thinkingConfig{Type: "disabled"},
+		}
+		return v.predictRaw(ctx, thinkingReq)
+	}
+
 	resp, err := v.client.CreateChatCompletion(ctx, req)
 	if err != nil {
 		return "", fmt.Errorf("OpenAI VLM request: %w", err)
@@ -160,6 +189,46 @@ func (v *RemoteAPIVLM) Predict(ctx context.Context, imgBytesList [][]byte, promp
 	}
 
 	content := resp.Choices[0].Message.Content
+	logger.Infof(ctx, "[VLM] OpenAI response received, len=%d", len(content))
+	return content, nil
+}
+
+// predictRaw 发送带非标准顶层字段（如 thinking）的请求体，OpenAI SDK 会丢掉这些字段。
+func (v *RemoteAPIVLM) predictRaw(ctx context.Context, body any) (string, error) {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return "", fmt.Errorf("marshal VLM request: %w", err)
+	}
+	endpoint := strings.TrimSuffix(v.baseURL, "/") + "/chat/completions"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	if err != nil {
+		return "", fmt.Errorf("build VLM request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+v.apiKey)
+	resp, err := v.httpClient.Do(httpReq)
+	if err != nil {
+		return "", fmt.Errorf("OpenAI VLM request: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("read VLM response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if len(respBody) > 500 {
+			respBody = respBody[:500]
+		}
+		return "", fmt.Errorf("OpenAI VLM request failed: status=%d body=%s", resp.StatusCode, string(respBody))
+	}
+	var chatResp openai.ChatCompletionResponse
+	if err := json.Unmarshal(respBody, &chatResp); err != nil {
+		return "", fmt.Errorf("decode VLM response: %w", err)
+	}
+	if len(chatResp.Choices) == 0 {
+		return "", fmt.Errorf("OpenAI VLM returned no choices")
+	}
+	content := chatResp.Choices[0].Message.Content
 	logger.Infof(ctx, "[VLM] OpenAI response received, len=%d", len(content))
 	return content, nil
 }
