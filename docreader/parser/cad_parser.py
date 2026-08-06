@@ -55,6 +55,9 @@ class CADParser(BaseParser):
             ColorPolicy,
             Configuration,
         )
+        # 复杂图纸每跳过/处理一个实体都会打一条 INFO 日志（还会进 docker logs），
+        # 万级实体时日志开销本身就让遍历到分钟级；渲染过程只留 WARNING 以上。
+        logging.getLogger("ezdxf").setLevel(logging.WARNING)
 
         if content[:6].startswith(b"AC10"):
             stream = io.BytesIO(content)  # 二进制 DXF
@@ -67,7 +70,21 @@ class CADParser(BaseParser):
             )
         doc = ezdxf.read(stream)
         msp = doc.modelspace()
-        fig = plt.figure(figsize=(16, 12), dpi=150)
+        # 复杂图纸（3DSOLID/HATCH/MESH/SURFACE）会让 ezdxf 渲染走到分钟级
+        # （HATCH 填充单实体 30s 超时、3DSOLID 逐个 skipped），而报价/结构识别
+        # 只需要轮廓线、尺寸与文字。渲染前删除重型实体；不可见实体交给绘制层
+        # 跳过（日志已降 WARNING，逐实体预删在大图上是额外瓶颈）。
+        # ponytail: 若某类图纸必须看填充/实体造型，再按图层白名单精确裁剪。
+        # HATCH/3DSOLID 常在块定义里（INSERT 引用的块），只删 modelspace 不够，
+        # 块内 HATCH 渲染仍会逐个 30s 超时。遍历全部块定义删除重型实体。
+        for block in doc.blocks:
+            for e in list(block):
+                if e.dxftype() in ("3DSOLID", "HATCH", "MESH", "SURFACE", "REGION"):
+                    try:
+                        block.delete_entity(e)
+                    except Exception:
+                        pass
+        fig = plt.figure(figsize=(14, 10), dpi=110)
         ax = fig.add_axes([0, 0, 1, 1])
         ax.set_aspect("equal")
         ax.axis("off")
