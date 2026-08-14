@@ -1032,7 +1032,7 @@ func (h *Handler) runVLMAnalysisIfNeeded(streamCtx *sseStreamContext, reqCtx *qa
 
 	vlmStart := time.Now()
 	h.analyzeImageAttachments(streamCtx.asyncCtx, reqCtx.images,
-		reqCtx.customAgent.Config.VLMModelID, reqCtx.query)
+		reqCtx.customAgent.Config.VLMModelID, reqCtx.query, engineeringQuoteRequest(reqCtx))
 
 	outputMsg := "已分析图片内容"
 	if mode == qaModeAgent {
@@ -1050,6 +1050,29 @@ func (h *Handler) runVLMAnalysisIfNeeded(streamCtx *sseStreamContext, reqCtx *qa
 			Iteration:  iteration,
 		},
 	})
+}
+
+// engineeringQuoteRequest 判断本轮是否工程图纸/报价场景（决定 VLM 走结构化抽取）。
+func engineeringQuoteRequest(rc *qaRequestContext) bool {
+	q := strings.ToLower(rc.query)
+	for _, kw := range []string{"核价", "报价", "bom", "图纸", "装配", "尺寸"} {
+		if strings.Contains(q, kw) {
+			return true
+		}
+	}
+	for _, a := range rc.attachmentMetas {
+		switch strings.ToLower(a.FileType) {
+		case ".pdf", ".dwg", ".dxf", ".xls", ".xlsx":
+			return true
+		}
+	}
+	for _, a := range rc.attachments {
+		switch strings.ToLower(a.FileType) {
+		case ".pdf", ".dwg", ".dxf", ".xls", ".xlsx":
+			return true
+		}
+	}
+	return false
 }
 
 // defaultAttachmentParseWaitTimeout bounds how long a QA turn waits for

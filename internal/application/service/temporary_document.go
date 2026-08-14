@@ -19,6 +19,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/infrastructure/chunker"
 	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
 	"github.com/Tencent/WeKnora/internal/logger"
+	vlm "github.com/Tencent/WeKnora/internal/models/vlm"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
@@ -441,7 +442,13 @@ func (s *temporaryDocumentService) parse(ctx context.Context, document *types.Te
 		}
 	}
 	content := result.MarkdownContent
-	if enriched := s.applyImageUnderstanding(ctx, ext, options, data, pageImages, content); enriched != "" {
+	// A hybrid PDF can have a substantial native text layer while still
+	// containing scanned engineering pages.  Do not use the aggregate text
+	// length as the only OCR gate: the parser already reports the authoritative
+	// per-page classification in metadata.
+	if enriched := s.applyImageUnderstandingWithScannedPages(
+		ctx, ext, options, data, pageImages, content, hasScannedPDFPages(metadata),
+	); enriched != "" {
 		content = enriched
 		metadata["image_understanding"] = "vlm"
 	}
@@ -465,6 +472,23 @@ func (s *temporaryDocumentService) applyImageUnderstanding(
 	pageImages [][]byte,
 	content string,
 ) string {
+	return s.applyImageUnderstandingWithScannedPages(ctx, ext, options, fileData, pageImages, content, false)
+}
+
+// applyImageUnderstandingWithScannedPages is the implementation behind the
+// compatibility wrapper above.  scannedPages comes from the document reader's
+// per-page PDF metadata, so a hybrid PDF is OCR'd even when its native text
+// layer exceeds temporaryDocumentLowTextRunes.  Ordinary text-layer PDFs keep
+// the existing low-text gate and therefore do not incur an extra VLM call.
+func (s *temporaryDocumentService) applyImageUnderstandingWithScannedPages(
+	ctx context.Context,
+	ext string,
+	options types.TemporaryDocumentCreateOptions,
+	fileData []byte,
+	pageImages [][]byte,
+	content string,
+	scannedPages bool,
+) string {
 	if options.VLMModelID == "" {
 		return ""
 	}
@@ -478,9 +502,9 @@ func (s *temporaryDocumentService) applyImageUnderstanding(
 		if !lowText || len(fileData) == 0 {
 			return ""
 		}
-		extracted = s.understandImagesWithVLM(ctx, options.VLMModelID, [][]byte{fileData}, false, true)
-	case options.ImageUnderstanding && lowText && len(pageImages) > 0:
-		extracted = s.understandImagesWithVLM(ctx, options.VLMModelID, pageImages, true, false)
+		extracted = s.understandImagesWithVLM(ctx, options.VLMModelID, [][]byte{fileData}, false, true, isEngineeringDrawingExt(ext))
+	case options.ImageUnderstanding && len(pageImages) > 0 && (lowText || scannedPages):
+		extracted = s.understandImagesWithVLM(ctx, options.VLMModelID, pageImages, true, false, isEngineeringDrawingExt(ext))
 	default:
 		return ""
 	}
@@ -503,7 +527,7 @@ func (s *temporaryDocumentService) applyImageUnderstanding(
 // little — get a semantic caption instead. Errors on individual images are
 // logged and skipped; the combined extracted text is returned best-effort.
 func (s *temporaryDocumentService) understandImagesWithVLM(
-	ctx context.Context, vlmModelID string, images [][]byte, scanned, captionFallback bool,
+	ctx context.Context, vlmModelID string, images [][]byte, scanned, captionFallback, engineering bool,
 ) string {
 	model, err := s.modelService.GetVLMModel(ctx, vlmModelID)
 	if err != nil {
@@ -545,10 +569,52 @@ func (s *temporaryDocumentService) understandImagesWithVLM(
 
 	parts := make([]string, 0, len(images)+1)
 	ocrRunes := 0
-	for _, t := range ocrResults {
+	for idx, t := range ocrResults {
 		if t != "" {
-			parts = append(parts, t)
+			if scanned {
+				// Keep a stable page boundary in the attachment text.  Besides
+				// making review/debugging possible, this lets downstream quote
+				// extraction bind dimensions to the page that produced them
+				// instead of silently merging adjacent scanned pages.
+				parts = append(parts, fmt.Sprintf("[scanned_pdf_page_%d]\n%s\n[/scanned_pdf_page_%d]", idx+1, t, idx+1))
+			} else {
+				parts = append(parts, t)
+			}
 			ocrRunes += len([]rune(t))
+		}
+	}
+
+	// 06-02：工程图纸/BOM 附件在 OCR 之外再做逐页结构化抽取（件名↔尺寸 JSON），
+	// 归并成附件级 BOM，供报价 Agent 逐件计价、明细逐款逐行。
+	if engineering {
+		pageJsons := make([]string, len(images))
+		wg2 := sync.WaitGroup{}
+		for idx, img := range images {
+			if len(img) == 0 {
+				continue
+			}
+			wg2.Add(1)
+			acquire()
+			go func(idx int, img []byte) {
+				defer wg2.Done()
+				defer release()
+				out, err := model.Predict(ctx, [][]byte{img}, vlm.StructuredExtractPrompt)
+				if err != nil {
+					logger.Warnf(ctx, "temporary document structured extraction failed on image %d: %v", idx, err)
+					return
+				}
+				pageJsons[idx] = out
+			}(idx, img)
+		}
+		wg2.Wait()
+		pages := make([]*vlm.PageExtraction, 0, len(images))
+		for _, out := range pageJsons {
+			if p := vlm.ParsePageExtraction(out); p != nil {
+				pages = append(pages, p)
+			}
+		}
+		if bom := vlm.MergePageExtractions(pages); bom != "" {
+			parts = append(parts, bom)
 		}
 	}
 
@@ -566,6 +632,30 @@ func (s *temporaryDocumentService) understandImagesWithVLM(
 	}
 
 	return strings.Join(parts, "\n\n")
+}
+
+// isEngineeringDrawingExt 判断附件是否为工程图纸类文件（.dwg/.dxf 恒为工程；其余否）。
+func isEngineeringDrawingExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".dwg", ".dxf":
+		return true
+	case ".pdf":
+		return true // 工程 PDF 与普通 PDF 无法用扩展名区分：结构化提示词对纯文本页安全降级（other/empty），成本换覆盖。
+	default:
+		return false
+	}
+}
+
+// hasScannedPDFPages reports the parser's authoritative scanned-page signal.
+// Newer docreaders provide scanned_page_count; older ones only provide the
+// image_source_type fallback.  Both are deliberately strict so a normal
+// text-layer PDF does not trigger duplicate OCR work.
+func hasScannedPDFPages(metadata map[string]string) bool {
+	if strings.EqualFold(strings.TrimSpace(metadata["image_source_type"]), "scanned_pdf") {
+		return true
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(metadata["scanned_page_count"]))
+	return err == nil && count > 0
 }
 
 // collectImageBytes gathers inline image bytes from parsed image refs, up to a

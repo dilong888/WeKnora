@@ -9,6 +9,7 @@ import (
 	filesvc "github.com/Tencent/WeKnora/internal/application/service/file"
 	"github.com/Tencent/WeKnora/internal/logger"
 	chat "github.com/Tencent/WeKnora/internal/models/chat"
+	vlm "github.com/Tencent/WeKnora/internal/models/vlm"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/google/uuid"
@@ -62,7 +63,7 @@ func (h *Handler) saveImageAttachments(ctx context.Context, images []ImageAttach
 // analyzeImageAttachments runs VLM analysis on saved images and populates Caption.
 // Used as a fallback for pure chat paths where the pipeline rewrite step won't run.
 // For RAG paths, image analysis is handled in the pipeline rewrite step instead.
-func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAttachment, vlmModelID string, userQuery string) {
+func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAttachment, vlmModelID string, userQuery string, engineering bool) {
 	if len(images) == 0 || vlmModelID == "" {
 		return
 	}
@@ -94,7 +95,7 @@ func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAtt
 		} else {
 			continue
 		}
-		prompt := buildImageAnalysisPrompt(userQuery)
+		prompt := buildImageAnalysisPrompt(userQuery, engineering)
 		analysis, analysisErr := vlmModel.Predict(ctx, [][]byte{imgBytes}, prompt)
 		if analysisErr != nil {
 			logger.Warnf(ctx, "VLM analysis failed for image %d: %v", i, analysisErr)
@@ -102,14 +103,33 @@ func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAtt
 			img.Caption = analysis
 		}
 	}
+	// 06-02：工程图纸/BOM 附件 → 逐页 JSON 归并成附件级结构化 BOM，注入报价 Agent 上下文。
+	if engineering {
+		pages := make([]*vlm.PageExtraction, 0, len(images))
+		for i := range images {
+			if p := vlm.ParsePageExtraction(images[i].Caption); p != nil {
+				pages = append(pages, p)
+			}
+		}
+		if bom := vlm.MergePageExtractions(pages); bom != "" && len(images) > 0 {
+			if images[0].Caption != "" {
+				images[0].Caption += "\n\n"
+			}
+			images[0].Caption += bom
+			logger.Infof(ctx, "structured BOM merged: %d pages", len(pages))
+		}
+	}
 }
 
 // buildImageAnalysisPrompt generates a context-aware VLM prompt based on the
 // user's question. Instead of doing generic OCR + Caption separately, we do a
 // single analysis call that is tailored to the user's intent.
-func buildImageAnalysisPrompt(userQuery string) string {
+func buildImageAnalysisPrompt(userQuery string, engineering bool) string {
 	if strings.TrimSpace(userQuery) == "" {
 		return "请分析这张图片的内容。如果包含文字，请提取关键文字信息；如果是自然图片，请描述其主要内容。用简洁的中文回答。"
+	}
+	if engineering {
+		return vlm.StructuredExtractPrompt
 	}
 	return fmt.Sprintf(
 		"用户的问题是：%s\n\n请分析图片中与用户问题相关的内容。"+
