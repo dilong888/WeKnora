@@ -19,6 +19,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/infrastructure/chunker"
 	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
 	"github.com/Tencent/WeKnora/internal/logger"
+	chat "github.com/Tencent/WeKnora/internal/models/chat"
 	vlm "github.com/Tencent/WeKnora/internal/models/vlm"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -431,6 +432,22 @@ func (s *temporaryDocumentService) parse(ctx context.Context, document *types.Te
 			}
 		}
 	}
+	// 06-02：docreader 页面图只有 resource:// 链接、无内联字节；用解析后的 ServingURL
+	// 还原页面字节，供工程图纸的结构化抽取使用（也补上扫描页 OCR 的字节缺口）。
+	if len(pageImages) == 0 && len(images) > 0 && chat.LocalImageResolver != nil {
+		resolved := make([][]byte, 0, len(images))
+		for _, im := range images {
+			if b, ok := chat.LocalImageResolver(im.URL); ok && len(b) > 0 {
+				resolved = append(resolved, b)
+			}
+		}
+		if len(resolved) > 0 {
+			pageImages = resolved
+			if maxOCRPages > 0 && len(pageImages) > maxOCRPages {
+				pageImages = pageImages[:maxOCRPages]
+			}
+		}
+	}
 	metadata := result.Metadata
 	if metadata == nil {
 		metadata = make(map[string]string)
@@ -502,9 +519,9 @@ func (s *temporaryDocumentService) applyImageUnderstandingWithScannedPages(
 		if !lowText || len(fileData) == 0 {
 			return ""
 		}
-		extracted = s.understandImagesWithVLM(ctx, options.VLMModelID, [][]byte{fileData}, false, true, isEngineeringDrawingExt(ext))
-	case options.ImageUnderstanding && len(pageImages) > 0 && (lowText || scannedPages):
-		extracted = s.understandImagesWithVLM(ctx, options.VLMModelID, pageImages, true, false, isEngineeringDrawingExt(ext))
+		extracted = s.understandImagesWithVLM(ctx, options.VLMModelID, [][]byte{fileData}, false, true, isEngineeringDrawingExt(ext), content)
+	case options.ImageUnderstanding && len(pageImages) > 0 && (lowText || scannedPages || isEngineeringDrawingExt(ext)):
+		extracted = s.understandImagesWithVLM(ctx, options.VLMModelID, pageImages, true, false, isEngineeringDrawingExt(ext), content)
 	default:
 		return ""
 	}
@@ -514,6 +531,9 @@ func (s *temporaryDocumentService) applyImageUnderstandingWithScannedPages(
 	}
 	if strings.TrimSpace(content) == "" {
 		return extracted
+	}
+	if isEngineeringDrawingExt(ext) {
+		return extracted + "\n\n" + content
 	}
 	return content + "\n\n" + extracted
 }
@@ -527,7 +547,7 @@ func (s *temporaryDocumentService) applyImageUnderstandingWithScannedPages(
 // little — get a semantic caption instead. Errors on individual images are
 // logged and skipped; the combined extracted text is returned best-effort.
 func (s *temporaryDocumentService) understandImagesWithVLM(
-	ctx context.Context, vlmModelID string, images [][]byte, scanned, captionFallback, engineering bool,
+	ctx context.Context, vlmModelID string, images [][]byte, scanned, captionFallback, engineering bool, ocrText string,
 ) string {
 	model, err := s.modelService.GetVLMModel(ctx, vlmModelID)
 	if err != nil {
@@ -548,24 +568,28 @@ func (s *temporaryDocumentService) understandImagesWithVLM(
 	acquire := func() { sem <- struct{}{} }
 	release := func() { <-sem }
 
-	for idx, img := range images {
-		if len(img) == 0 {
-			continue
-		}
-		wg.Add(1)
-		acquire()
-		go func(idx int, img []byte) {
-			defer wg.Done()
-			defer release()
-			ocrText, ocrErr := model.Predict(ctx, [][]byte{img}, ocrPrompt)
-			if ocrErr != nil {
-				logger.Warnf(ctx, "temporary document VLM OCR failed on image %d: %v", idx, ocrErr)
-				return
+	// 06-02：工程图纸走结构化抽取、跳过逐页 OCR（富文本 PDF 文本层已有原文，
+	// 结构化输出才解决「件名↔尺寸」对应）；其余仍 OCR-first。
+	if !engineering {
+		for idx, img := range images {
+			if len(img) == 0 {
+				continue
 			}
-			ocrResults[idx] = sanitizeOCRText(ocrText)
-		}(idx, img)
+			wg.Add(1)
+			acquire()
+			go func(idx int, img []byte) {
+				defer wg.Done()
+				defer release()
+				ocrText, ocrErr := model.Predict(ctx, [][]byte{img}, ocrPrompt)
+				if ocrErr != nil {
+					logger.Warnf(ctx, "temporary document VLM OCR failed on image %d: %v", idx, ocrErr)
+					return
+				}
+				ocrResults[idx] = sanitizeOCRText(ocrText)
+			}(idx, img)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	parts := make([]string, 0, len(images)+1)
 	ocrRunes := 0
@@ -584,37 +608,16 @@ func (s *temporaryDocumentService) understandImagesWithVLM(
 		}
 	}
 
-	// 06-02：工程图纸/BOM 附件在 OCR 之外再做逐页结构化抽取（件名↔尺寸 JSON），
-	// 归并成附件级 BOM，供报价 Agent 逐件计价、明细逐款逐行。
+	// 06-03：工程图纸/BOM 附件的逐页结构化抽取已外置到独立服务 quote-vision
+	// （快速检修点）：app 只做一次性转发，改提示词/解析不再重建 app。
 	if engineering {
-		pageJsons := make([]string, len(images))
-		wg2 := sync.WaitGroup{}
-		for idx, img := range images {
-			if len(img) == 0 {
-				continue
-			}
-			wg2.Add(1)
-			acquire()
-			go func(idx int, img []byte) {
-				defer wg2.Done()
-				defer release()
-				out, err := model.Predict(ctx, [][]byte{img}, vlm.StructuredExtractPrompt)
-				if err != nil {
-					logger.Warnf(ctx, "temporary document structured extraction failed on image %d: %v", idx, err)
-					return
-				}
-				pageJsons[idx] = out
-			}(idx, img)
-		}
-		wg2.Wait()
-		pages := make([]*vlm.PageExtraction, 0, len(images))
-		for _, out := range pageJsons {
-			if p := vlm.ParsePageExtraction(out); p != nil {
-				pages = append(pages, p)
-			}
-		}
-		if bom := vlm.MergePageExtractions(pages); bom != "" {
-			parts = append(parts, bom)
+		bom, err := vlm.ExtractBOM(ctx, images, ocrText)
+		if err != nil {
+			logger.Warnf(ctx, "quote-vision extraction failed: %v", err)
+		} else if bom != "" {
+			// BOM 前置：附件内容按行数截断，尾部会被切掉；BOM 放最前保证进入 Agent 上下文。
+			parts = append([]string{bom}, parts...)
+			logger.Infof(ctx, "quote-vision BOM merged: %d bytes", len(bom))
 		}
 	}
 
@@ -660,6 +663,10 @@ func hasScannedPDFPages(metadata map[string]string) bool {
 
 // collectImageBytes gathers inline image bytes from parsed image refs, up to a
 // cap, for the VLM OCR fallback. Refs without inline data are skipped.
+func (s *temporaryDocumentService) callQuoteVision(ctx context.Context, images [][]byte, ocrText string) (string, error) {
+	return vlm.ExtractBOM(ctx, images, ocrText)
+}
+
 func collectImageBytes(refs []types.ImageRef, limit int) [][]byte {
 	if limit <= 0 {
 		return nil

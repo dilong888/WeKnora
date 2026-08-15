@@ -45,8 +45,10 @@ const (
 		"2. Preserve the original document's paragraph and hierarchical structure as much as possible.\n" +
 		"3. If there are tables, use Markdown table syntax to represent them.\n" +
 		"4. If there are mathematical formulas, use LaTeX format wrapped in $ or $$.\n" +
-		"5. Output ONLY the extracted text content. Do NOT include any HTML tags, reasoning, or unrelated comments.\n" +
-		"6. If there is absolutely no recognizable text content in the image, reply ONLY with: No text content.\n" +
+		"5. For engineering drawings, CAD drawings, plans, schematics, and product sheets, transcribe EVERY visible dimension and numeric label. This includes values on dimension lines or arrows, extension lines, callouts, legends, title blocks, tables, and TOP VIEW, FRONT VIEW, or SIDE VIEW annotations. Do not summarize or silently omit a dimension because it is small, repeated, or outside the main text.\n" +
+		"6. Preserve the exact digits, decimal points, signs, symbols, and units (for example mm, cm, m, or degrees), and keep each value associated with its view or callout. If a character is unclear, write [待核实] next to the uncertain text instead of dropping it.\n" +
+		"7. Output ONLY the extracted text content. Do NOT include any HTML tags, reasoning, or unrelated comments.\n" +
+		"8. If there is absolutely no recognizable text content in the image, reply ONLY with: No text content.\n" +
 		"</instructions>"
 )
 

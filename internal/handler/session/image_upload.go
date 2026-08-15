@@ -74,6 +74,34 @@ func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAtt
 		return
 	}
 
+	// 06-03：工程图纸/BOM 附件 → 一次性转发独立服务 quote-vision（单份提示词）。
+	if engineering {
+		bytesList := make([][]byte, 0, len(images))
+		for i := range images {
+			var b []byte
+			if images[i].Data != "" {
+				b, _, _ = decodeDataURI(images[i].Data)
+			} else if images[i].URL != "" {
+				b, _ = chat.LocalImageResolver(images[i].URL)
+			}
+			if len(b) > 0 {
+				bytesList = append(bytesList, b)
+			}
+		}
+		if len(bytesList) > 0 {
+			bom, bomErr := vlm.ExtractBOM(ctx, bytesList, "")
+			if bomErr != nil {
+				logger.Warnf(ctx, "quote-vision extraction failed: %v", bomErr)
+			} else if bom != "" {
+				if images[0].Caption != "" {
+					images[0].Caption += "\n\n"
+				}
+				images[0].Caption += bom
+				logger.Infof(ctx, "quote-vision BOM merged: %d bytes", len(bom))
+			}
+		}
+		return
+	}
 	for i := range images {
 		img := &images[i]
 		var imgBytes []byte
@@ -85,7 +113,6 @@ func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAtt
 			}
 			imgBytes = b
 		} else if img.URL != "" {
-			// 附件渲染图（resource:// 等）走应用层解析器取字节，保证 CAD/文档渲染图也能进 VLM。
 			b, ok := chat.LocalImageResolver(img.URL)
 			if !ok || len(b) == 0 {
 				logger.Warnf(ctx, "Failed to resolve image URL %q for VLM analysis", img.URL)
@@ -103,22 +130,6 @@ func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAtt
 			img.Caption = analysis
 		}
 	}
-	// 06-02：工程图纸/BOM 附件 → 逐页 JSON 归并成附件级结构化 BOM，注入报价 Agent 上下文。
-	if engineering {
-		pages := make([]*vlm.PageExtraction, 0, len(images))
-		for i := range images {
-			if p := vlm.ParsePageExtraction(images[i].Caption); p != nil {
-				pages = append(pages, p)
-			}
-		}
-		if bom := vlm.MergePageExtractions(pages); bom != "" && len(images) > 0 {
-			if images[0].Caption != "" {
-				images[0].Caption += "\n\n"
-			}
-			images[0].Caption += bom
-			logger.Infof(ctx, "structured BOM merged: %d pages", len(pages))
-		}
-	}
 }
 
 // buildImageAnalysisPrompt generates a context-aware VLM prompt based on the
@@ -127,9 +138,6 @@ func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAtt
 func buildImageAnalysisPrompt(userQuery string, engineering bool) string {
 	if strings.TrimSpace(userQuery) == "" {
 		return "请分析这张图片的内容。如果包含文字，请提取关键文字信息；如果是自然图片，请描述其主要内容。用简洁的中文回答。"
-	}
-	if engineering {
-		return vlm.StructuredExtractPrompt
 	}
 	return fmt.Sprintf(
 		"用户的问题是：%s\n\n请分析图片中与用户问题相关的内容。"+
