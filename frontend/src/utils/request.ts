@@ -264,6 +264,10 @@ export function postUpload(
   config: any = {},
 ): Promise<any> {
   return instance.post(url, data, {
+    // 聊天大附件允许慢速上传；普通上传仍为十分钟，调用方可覆盖或取消。
+    timeout: /^\/api\/v1\/sessions\/[^/?#]+\/attachments(?:[?#]|$)/.test(url)
+      ? 60 * 60 * 1000
+      : 10 * 60 * 1000,
     ...config,
     headers: {
       "Content-Type": "multipart/form-data",
