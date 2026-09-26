@@ -205,6 +205,7 @@ func (s *agentService) CreateAgentEngine(
 
 	// 2. Build tool registry
 	toolRegistry := tools.NewToolRegistry()
+	toolRegistry.ConfigureQuoteGateway(s.db, sessionID)
 	if config.MaxToolOutputChars > 0 {
 		toolRegistry.SetMaxToolOutputSize(config.MaxToolOutputChars)
 	}

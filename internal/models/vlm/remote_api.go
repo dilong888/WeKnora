@@ -23,7 +23,31 @@ const (
 	defaultTimeout = 180 * time.Second
 	defaultMaxToks = 5000
 	defaultTemp    = float32(0.1)
+	// volcengineThinkingEnv opts a Volcengine Ark VLM out of deep thinking.
+	// Seed 2.1 turns reasoning on by default, which helps engineering drawings
+	// but costs minutes on plain image/OCR extraction; set
+	// VOLCENGINE_VLM_THINKING=0/false/off/disabled/no for the low-latency path.
+	volcengineThinkingEnv = "VOLCENGINE_VLM_THINKING"
 )
+
+// volcengineThinkingEnabled reports whether Volcengine deep thinking stays on.
+// Any other value (including unset) keeps the vendor default.
+func volcengineThinkingEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(volcengineThinkingEnv))) {
+	case "0", "false", "off", "disabled", "no":
+		return false
+	default:
+		return true
+	}
+}
+
+// isVolcengineVLM reports whether the model row names Volcengine Ark. The
+// catalog provider id is the vendor key ("volcengine"); anything else keeps
+// its own default, because thinking is a vendor-specific dialect the chat
+// client already resolves through the model catalog.
+func isVolcengineVLM(provider string) bool {
+	return strings.EqualFold(strings.TrimSpace(provider), "volcengine")
+}
 
 // vlmHTTPTimeout returns the HTTP client timeout for VLM requests, read from
 // the VLM_HTTP_TIMEOUT_SECONDS env var when set (and positive), falling back to
@@ -46,6 +70,10 @@ type RemoteAPIVLM struct {
 	modelID     string
 	chat        chat.Chat
 	temperature float64
+	// thinkingOff pins reasoning off for this model when the deployment asked
+	// for it; false means "express no preference" and lets the catalog dialect
+	// apply the vendor default.
+	thinkingOff bool
 }
 
 // NewRemoteAPIVLM creates a remote-API backed VLM instance.
@@ -88,6 +116,7 @@ func NewRemoteAPIVLM(config *Config) (*RemoteAPIVLM, error) {
 		modelID:     config.ModelID,
 		chat:        client,
 		temperature: temp,
+		thinkingOff: isVolcengineVLM(config.Provider) && !volcengineThinkingEnabled(),
 	}, nil
 }
 
@@ -111,10 +140,15 @@ func (v *RemoteAPIVLM) Predict(ctx context.Context, imgBytesList [][]byte, promp
 
 	ctx, cancel := context.WithTimeout(ctx, vlmHTTPTimeout())
 	defer cancel()
-	resp, err := v.chat.Chat(ctx, []chat.Message{{Role: "user", MultiContent: parts}}, &chat.ChatOptions{
+	opts := &chat.ChatOptions{
 		Temperature: v.temperature,
 		MaxTokens:   defaultMaxToks,
-	})
+	}
+	if v.thinkingOff {
+		off := false
+		opts.Thinking = &off
+	}
+	resp, err := v.chat.Chat(ctx, []chat.Message{{Role: "user", MultiContent: parts}}, opts)
 	if err != nil {
 		return "", fmt.Errorf("VLM request: %w", err)
 	}

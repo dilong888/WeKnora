@@ -1321,6 +1321,7 @@ func (h *Handler) executeQA(reqCtx *qaRequestContext, mode qaMode, generateTitle
 	asyncDone := make(chan struct{})
 	go func() {
 		defer close(asyncDone)
+		attachmentFailed := false
 		defer func() {
 			if r := recover(); r != nil {
 				if streamCtx.releaseTurn != nil {
@@ -1364,14 +1365,21 @@ func (h *Handler) executeQA(reqCtx *qaRequestContext, mode qaMode, generateTitle
 						injected = streamCtx.steerSink.InjectedIDs()
 					}
 					h.discardSteerBacklog(updateCtx, sessionID, streamCtx.assistantMessage.ID, injected)
-					h.completeStreamAssistantMessage(
-						updateCtx, streamCtx, reqCtx.query, reqCtx.userMessageID,
-					)
+					// An attachment failure already persisted this turn's
+					// terminal text; completing it again would overwrite that
+					// message and index a failed turn as knowledge.
+					if !attachmentFailed {
+						h.completeStreamAssistantMessage(
+							updateCtx, streamCtx, reqCtx.query, reqCtx.userMessageID,
+						)
+					}
 				} else {
 					kicked := h.kickNextRunFromSteerBacklog(updateCtx, reqCtx, streamCtx)
-					h.completeStreamAssistantMessage(
-						updateCtx, streamCtx, reqCtx.query, reqCtx.userMessageID,
-					)
+					if !attachmentFailed {
+						h.completeStreamAssistantMessage(
+							updateCtx, streamCtx, reqCtx.query, reqCtx.userMessageID,
+						)
+					}
 					// A /steer that landed while we were completing still sits
 					// on this run. Claim it before ClearLiveRun so it is not
 					// stranded on a list nobody will drain.
@@ -1394,9 +1402,27 @@ func (h *Handler) executeQA(reqCtx *qaRequestContext, mode qaMode, generateTitle
 			}
 		}()
 
-		// Resolve pre-uploaded attachments (may still be parsing): waits with a
-		// timeline step so the send is not blocked, then injects content/images.
-		h.resolveTemporaryAttachments(streamCtx, reqCtx)
+		// Resolve pre-uploaded attachments (may still be parsing). Strict quote
+		// agents keep the request visible while waiting, but never continue with
+		// a partial attachment set.
+		if attachmentErr := h.resolveTemporaryAttachments(streamCtx, reqCtx); attachmentErr != nil {
+			if streamCtx.asyncCtx.Err() != nil {
+				logger.Infof(streamCtx.asyncCtx, "attachment resolution cancelled for session: %s", sessionID)
+				return
+			}
+			attachmentFailed = true
+			logger.Warnf(streamCtx.asyncCtx, "attachment resolution failed for session %s: %v", sessionID, attachmentErr)
+			streamCtx.eventBus.Emit(streamCtx.asyncCtx, event.Event{
+				Type:      event.EventError,
+				SessionID: sessionID,
+				Data: event.ErrorData{
+					Error:     attachmentErr.Error(),
+					Stage:     "attachment_parsing",
+					SessionID: sessionID,
+				},
+			})
+			return
+		}
 
 		// Run VLM image analysis if applicable
 		h.runVLMAnalysisIfNeeded(streamCtx, reqCtx, mode)
@@ -1499,7 +1525,7 @@ func (h *Handler) runVLMAnalysisIfNeeded(streamCtx *sseStreamContext, reqCtx *qa
 
 	vlmStart := time.Now()
 	h.analyzeImageAttachments(streamCtx.asyncCtx, reqCtx.images,
-		reqCtx.customAgent.Config.VLMModelID, reqCtx.query)
+		reqCtx.customAgent.Config.VLMModelID, reqCtx.query, engineeringQuoteRequest(reqCtx))
 
 	outputMsg := "已分析图片内容"
 	if mode == qaModeAgent {
@@ -1538,12 +1564,12 @@ func attachmentParseWaitTimeout() time.Duration {
 }
 
 // resolveTemporaryAttachments selects prompt content for pre-uploaded documents
-// after the SSE stream is live. When any attachment is still parsing it emits a
-// "attachment_parsing" timeline step and waits (bounded); unfinished attachments
-// are skipped rather than blocking or failing the whole turn.
-func (h *Handler) resolveTemporaryAttachments(streamCtx *sseStreamContext, reqCtx *qaRequestContext) {
+// after the SSE stream is live. It preserves WeKnora's normal partial-attachment
+// behavior, while quote agents can require every attachment to be ready before
+// any downstream VLM/Agent work starts.
+func (h *Handler) resolveTemporaryAttachments(streamCtx *sseStreamContext, reqCtx *qaRequestContext) error {
 	if len(reqCtx.attachmentIDs) == 0 {
-		return
+		return nil
 	}
 	ctx := streamCtx.asyncCtx
 	sessionID := reqCtx.sessionID
@@ -1553,6 +1579,14 @@ func (h *Handler) resolveTemporaryAttachments(streamCtx *sseStreamContext, reqCt
 
 	start := time.Now()
 	var toolCallID string
+	var resolveErr error
+	requireAllReady := reqCtx.customAgent != nil && reqCtx.customAgent.Config.AttachmentRequireAllReady
+	waitCtx := ctx
+	if requireAllReady && reqCtx.customAgent.Config.AttachmentParseWaitTimeoutSec > 0 {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, time.Duration(reqCtx.customAgent.Config.AttachmentParseWaitTimeoutSec)*time.Second)
+		defer cancel()
+	}
 	if h.hasPendingAttachments(ctx, tenantID, sessionID, reqCtx.attachmentIDs) {
 		toolCallID = uuid.New().String()
 		streamCtx.eventBus.Emit(ctx, event.Event{
@@ -1564,29 +1598,45 @@ func (h *Handler) resolveTemporaryAttachments(streamCtx *sseStreamContext, reqCt
 				Iteration:  0,
 			},
 		})
-		waitTimeout := attachmentParseWaitTimeout()
-		if reqCtx.customAgent != nil && reqCtx.customAgent.Config.AttachmentParseWaitTimeoutSec > 0 {
-			waitTimeout = time.Duration(reqCtx.customAgent.Config.AttachmentParseWaitTimeoutSec) * time.Second
+		if requireAllReady {
+			resolveErr = h.waitForAllAttachments(waitCtx, tenantID, sessionID, reqCtx.attachmentIDs)
+		} else {
+			waitTimeout := attachmentParseWaitTimeout()
+			if reqCtx.customAgent != nil && reqCtx.customAgent.Config.AttachmentParseWaitTimeoutSec > 0 {
+				waitTimeout = time.Duration(reqCtx.customAgent.Config.AttachmentParseWaitTimeoutSec) * time.Second
+			}
+			h.waitForAttachments(ctx, tenantID, sessionID, reqCtx.attachmentIDs, waitTimeout)
 		}
-		h.waitForAttachments(ctx, tenantID, sessionID, reqCtx.attachmentIDs, waitTimeout)
+	} else if requireAllReady {
+		resolveErr = h.waitForAllAttachments(waitCtx, tenantID, sessionID, reqCtx.attachmentIDs)
 	}
 
-	readyIDs, skipped := h.partitionReadyAttachments(ctx, tenantID, sessionID, reqCtx.attachmentIDs)
+	var readyIDs []string
+	skipped := 0
+	if resolveErr == nil {
+		readyIDs, skipped = h.partitionReadyAttachments(ctx, tenantID, sessionID, reqCtx.attachmentIDs)
+		if requireAllReady && skipped > 0 {
+			resolveErr = fmt.Errorf("附件未全部完成解析，本轮未开始分析")
+		}
+	}
 
 	var temporaryResult *types.TemporaryDocumentPromptResult
-	var resolveErr error
-	if len(readyIDs) > 0 {
+	if resolveErr == nil && len(readyIDs) > 0 {
 		temporaryResult, resolveErr = h.temporaryDocuments.ResolveForPrompt(ctx, tenantID, sessionID, readyIDs, reqCtx.query)
 	}
 
 	if toolCallID != "" {
 		output := fmt.Sprintf("已解析 %d 个附件", len(readyIDs))
-		if skipped > 0 {
+		if skipped > 0 && !requireAllReady {
 			output += fmt.Sprintf("，%d 个未完成已跳过", skipped)
 		}
 		success := resolveErr == nil
 		if resolveErr != nil {
-			output = fmt.Sprintf("附件解析失败: %v", resolveErr)
+			if requireAllReady {
+				output = fmt.Sprintf("附件未全部完成，已停止本轮分析: %v", resolveErr)
+			} else {
+				output = fmt.Sprintf("附件解析失败: %v", resolveErr)
+			}
 		}
 		streamCtx.eventBus.Emit(ctx, event.Event{
 			Type:      event.EventAgentToolResult,
@@ -1609,8 +1659,21 @@ func (h *Handler) resolveTemporaryAttachments(streamCtx *sseStreamContext, reqCt
 	if resolveErr != nil || temporaryResult == nil {
 		if resolveErr != nil {
 			logger.Warnf(ctx, "temporary attachment resolution failed for session %s: %v", sessionID, resolveErr)
+			if ctx.Err() == nil {
+				// Errors sent only through SSE disappear on refresh. Persist the
+				// same terminal text, without indexing a failed turn as knowledge.
+				resolveErr = fmt.Errorf("%w。附件全部就绪前不会开始分析；请查看附件状态，完成后可手动重新发送，无需重传已成功上传的文件。", resolveErr)
+				streamCtx.assistantMessage.Content = resolveErr.Error()
+				streamCtx.assistantMessage.IsCompleted = true
+				streamCtx.assistantMessage.UpdatedAt = time.Now()
+				updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				if err := h.messageService.UpdateMessage(updateCtx, streamCtx.assistantMessage); err != nil {
+					logger.Warnf(updateCtx, "persist attachment failure for session %s: %v", sessionID, err)
+				}
+				cancel()
+			}
 		}
-		return
+		return resolveErr
 	}
 
 	attachments := temporaryResult.Attachments
@@ -1636,6 +1699,7 @@ func (h *Handler) resolveTemporaryAttachments(streamCtx *sseStreamContext, reqCt
 			reqCtx.images = append(reqCtx.images, ImageAttachment{URL: imageURL})
 		}
 	}
+	return nil
 }
 
 // persistResolvedAttachmentContent writes the parsed content of pre-uploaded
@@ -1721,6 +1785,62 @@ func (h *Handler) hasPendingAttachments(ctx context.Context, tenantID uint64, se
 		}
 	}
 	return false
+}
+
+// A safety bound, never permission to use a partial set. Reduce redundant
+// parsing work instead of extending the user-facing wait.
+const strictAttachmentWaitTimeout = 10 * time.Minute
+
+// waitForAllAttachments waits for every attachment to become ready. It is used
+// only by agents that explicitly require complete attachment input; failed or
+// stuck documents return an error instead of being silently omitted.
+func (h *Handler) waitForAllAttachments(ctx context.Context, tenantID uint64, sessionID string, ids []string) error {
+	deadline := time.Now().Add(strictAttachmentWaitTimeout)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pending := make([]string, 0)
+		failed := make([]string, 0)
+		for _, id := range ids {
+			doc, err := h.temporaryDocuments.Get(ctx, tenantID, sessionID, id)
+			if err != nil {
+				return fmt.Errorf("读取附件状态失败: %w", err)
+			}
+			if doc == nil {
+				return fmt.Errorf("附件 %s 不存在，本轮未开始分析", id)
+			}
+			switch doc.Status {
+			case types.TemporaryDocumentStatusReady:
+			case types.TemporaryDocumentStatusUploaded, types.TemporaryDocumentStatusProcessing:
+				pending = append(pending, doc.FileName)
+			case types.TemporaryDocumentStatusFailed:
+				detail := strings.TrimSpace(doc.ErrorMessage)
+				if detail == "" {
+					detail = "解析失败"
+				}
+				failed = append(failed, fmt.Sprintf("%s（%s）", doc.FileName, detail))
+			default:
+				return fmt.Errorf("附件 %s 状态异常（%s），本轮未开始分析", doc.FileName, doc.Status)
+			}
+		}
+		if len(failed) > 0 {
+			return fmt.Errorf("附件解析失败：%s", strings.Join(failed, "；"))
+		}
+		if len(pending) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("等待附件解析超时：%s，本轮未开始分析", strings.Join(pending, "；"))
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("等待附件 %s 结束：%w", strings.Join(pending, "；"), ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 // waitForAttachments polls until no attachment is pending or the timeout / ctx
@@ -1974,4 +2094,27 @@ func (h *Handler) recordAnswerSources(ctx context.Context, assistantMessage *typ
 		})
 	}
 	h.memoryService.RecordAnswerSources(ctx, refs)
+}
+
+// engineeringQuoteRequest 判断本轮是否工程图纸/报价场景（决定 VLM 走结构化抽取，06-02）。
+func engineeringQuoteRequest(rc *qaRequestContext) bool {
+	q := strings.ToLower(rc.query)
+	for _, kw := range []string{"核价", "报价", "bom", "图纸", "装配", "尺寸"} {
+		if strings.Contains(q, kw) {
+			return true
+		}
+	}
+	for _, a := range rc.attachmentMetas {
+		switch strings.ToLower(a.FileType) {
+		case ".pdf", ".dwg", ".dxf", ".xls", ".xlsx":
+			return true
+		}
+	}
+	for _, a := range rc.attachments {
+		switch strings.ToLower(a.FileType) {
+		case ".pdf", ".dwg", ".dxf", ".xls", ".xlsx":
+			return true
+		}
+	}
+	return false
 }

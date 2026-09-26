@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"sort"
 	"strings"
 	"time"
 
@@ -144,6 +145,11 @@ type MessageAttachment struct {
 	TokenCount     int    `json:"token_count,omitempty"`     // Approximate tokens in the parsed document
 	SelectedChunks int    `json:"selected_chunks,omitempty"` // Chunks included in this message prompt
 	TotalChunks    int    `json:"total_chunks,omitempty"`    // Total parsed chunks
+	// Evidence is parser/OCR provenance copied from a session temporary
+	// document. It is deliberately a small string map so old message rows stay
+	// JSON-compatible and the prompt can carry deterministic source facts
+	// without exposing the storage URL.
+	Evidence map[string]string `json:"evidence,omitempty"`
 }
 
 // MessageAttachments is a slice of MessageAttachment for database storage
@@ -172,6 +178,27 @@ func (attachments MessageAttachments) BuildPrompt() string {
 			sb.WriteString(fmt.Sprintf("<selected_chunks>%d/%d</selected_chunks>\n", att.SelectedChunks, att.TotalChunks))
 		}
 		sb.WriteString("</metadata>\n")
+		if len(att.Evidence) > 0 || att.ID != "" {
+			sb.WriteString("<provenance>\n")
+			provenance := make(map[string]string, len(att.Evidence)+1)
+			for key, value := range att.Evidence {
+				provenance[key] = value
+			}
+			// Trusted session metadata: never accept an attachment ID from model text.
+			if att.ID != "" {
+				provenance["attachment_id"] = att.ID
+			}
+			keys := make([]string, 0, len(provenance))
+			for key := range provenance {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
+				sb.WriteString(fmt.Sprintf("<field name=\"%s\">%s</field>\n",
+					html.EscapeString(key), html.EscapeString(provenance[key])))
+			}
+			sb.WriteString("</provenance>\n")
+		}
 
 		if att.Content != "" {
 			sb.WriteString("<content>\n")

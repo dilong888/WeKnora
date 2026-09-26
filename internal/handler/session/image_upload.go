@@ -8,6 +8,7 @@ import (
 
 	filesvc "github.com/Tencent/WeKnora/internal/application/service/file"
 	"github.com/Tencent/WeKnora/internal/logger"
+	vlm "github.com/Tencent/WeKnora/internal/models/vlm"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/google/uuid"
@@ -61,7 +62,7 @@ func (h *Handler) saveImageAttachments(ctx context.Context, images []ImageAttach
 // analyzeImageAttachments runs VLM analysis on saved images and populates Caption.
 // Used as a fallback for pure chat paths where the pipeline rewrite step won't run.
 // For RAG paths, image analysis is handled in the pipeline rewrite step instead.
-func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAttachment, vlmModelID string, userQuery string) {
+func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAttachment, vlmModelID string, userQuery string, engineering bool) {
 	if len(images) == 0 || vlmModelID == "" {
 		return
 	}
@@ -72,6 +73,45 @@ func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAtt
 		return
 	}
 
+	// 06-03：工程图纸/BOM 附件 → 一次性转发独立服务 quote-vision（单份提示词）。
+	if engineering {
+		bytesList := make([][]byte, 0, len(images))
+		for i := range images {
+			if images[i].Data == "" {
+				continue
+			}
+			if b, _, decErr := decodeDataURI(images[i].Data); decErr == nil && len(b) > 0 {
+				bytesList = append(bytesList, b)
+			}
+		}
+		if len(bytesList) > 0 {
+			attachmentID := vlm.ImageAttachmentID(bytesList)
+			res, vlmErr := vlm.ExtractBOM(ctx, bytesList, "")
+			if vlmErr != nil {
+				logger.Warnf(ctx, "quote-vision extraction failed: %v", vlmErr)
+			} else {
+				var sb strings.Builder
+				if strings.TrimSpace(res.Facts) != "" {
+					if materializeErr := vlm.MaterializeSnapshot(ctx, attachmentID, res.Facts); materializeErr != nil {
+						logger.Warnf(ctx, "quote snapshot materialization failed: attachment_id=%s err=%v", attachmentID, materializeErr)
+					} else {
+						sb.WriteString(fmt.Sprintf("<quote_attachment id=%q/>\n", attachmentID))
+					}
+				}
+				if res.Bom != "" {
+					sb.WriteString(res.Bom)
+				}
+				if merged := sb.String(); merged != "" {
+					if images[0].Caption != "" {
+						images[0].Caption += "\n\n"
+					}
+					images[0].Caption += merged
+					logger.Infof(ctx, "quote-vision merged %d bytes", len(merged))
+				}
+			}
+		}
+		return
+	}
 	for i := range images {
 		img := &images[i]
 		if img.Data == "" {
@@ -82,7 +122,7 @@ func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAtt
 			logger.Warnf(ctx, "Failed to decode image %d for VLM analysis: %v", i, decErr)
 			continue
 		}
-		prompt := buildImageAnalysisPrompt(userQuery)
+		prompt := buildImageAnalysisPrompt(userQuery, engineering)
 		analysis, analysisErr := vlmModel.Predict(ctx, [][]byte{imgBytes}, prompt)
 		if analysisErr != nil {
 			logger.Warnf(ctx, "VLM analysis failed for image %d: %v", i, analysisErr)
@@ -95,7 +135,7 @@ func (h *Handler) analyzeImageAttachments(ctx context.Context, images []ImageAtt
 // buildImageAnalysisPrompt generates a context-aware VLM prompt based on the
 // user's question. Instead of doing generic OCR + Caption separately, we do a
 // single analysis call that is tailored to the user's intent.
-func buildImageAnalysisPrompt(userQuery string) string {
+func buildImageAnalysisPrompt(userQuery string, engineering bool) string {
 	if strings.TrimSpace(userQuery) == "" {
 		return "请分析这张图片的内容。如果包含文字，请提取关键文字信息；如果是自然图片，请描述其主要内容。用简洁的中文回答。"
 	}

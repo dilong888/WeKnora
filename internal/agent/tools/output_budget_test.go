@@ -75,6 +75,19 @@ func TestExecuteToolLeavesOutputWithinBudgetUntouched(t *testing.T) {
 	assert.Equal(t, output, result.Output)
 }
 
+func TestExecuteToolStructuredRunJSONFailsClosedInsteadOfTruncating(t *testing.T) {
+	registry := NewToolRegistry()
+	registry.SetMaxToolOutputSize(1000)
+	registry.RegisterTool(&budgetProbeTool{output: "RUN_JSON=" + strings.Repeat("{", 5000)})
+
+	result, err := registry.ExecuteTool(context.Background(), "budget_probe", json.RawMessage(`{}`))
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.False(t, result.Success)
+	assert.Empty(t, result.Output)
+	assert.Contains(t, result.Error, "structured tool output exceeds")
+}
+
 func TestSplitBudgetFairly(t *testing.T) {
 	t.Run("everything fits", func(t *testing.T) {
 		assert.Equal(t, []int{10, 20, 30}, splitBudgetFairly(100, []int{10, 20, 30}))

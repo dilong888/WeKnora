@@ -320,6 +320,8 @@ func isValidFileType(fileName string) bool {
 		"jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp",
 		// audio
 		"mp3", "wav", "m4a", "flac", "ogg", "aac",
+		// CAD drawings (rendered to PNG by docreader, read via VLM)
+		"dwg", "dxf",
 	}
 
 	for _, t := range supportedTypes {

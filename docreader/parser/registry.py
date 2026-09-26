@@ -2,6 +2,7 @@ import logging
 from typing import Callable, Dict, List, Optional, Tuple, Type
 
 from docreader.parser.base_parser import BaseParser
+from docreader.parser.cad_parser import CADParser
 from docreader.parser.doc_parser import DocParser
 from docreader.parser.docx2_parser import Docx2Parser
 from docreader.parser.epub_parser import EPUBParser
@@ -160,6 +161,8 @@ def _build_default_registry() -> ParserEngineRegistry:
         BUILTIN_ENGINE,
         {
             "docx": Docx2Parser,
+            "dxf": CADParser,
+            "dwg": CADParser,
             "doc": DocParser,
             "pdf": PDFParser,
             "md": MarkdownParser,

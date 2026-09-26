@@ -15,6 +15,7 @@ import (
 
 // ToolRegistry manages the registration and retrieval of tools
 type ToolRegistry struct {
+	quoteGateway      *quoteGateway
 	tools             map[string]types.Tool
 	deferred          map[string]bool
 	mcpDirect         bool // Full exposure is an explicit compatibility path.
@@ -247,6 +248,9 @@ func (r *ToolRegistry) execute(ctx context.Context, tool types.Tool, args json.R
 			maxOutput = toolLimit
 		}
 	}
+	if r.quoteGateway != nil {
+		ctx = context.WithValue(ctx, quoteGatewayKey{}, r.quoteGateway)
+	}
 	result, execErr := tool.Execute(WithOutputBudget(ctx, maxOutput), args)
 	if result == nil {
 		result = &types.ToolResult{Success: false, Error: "tool returned no result"}
@@ -257,12 +261,24 @@ func (r *ToolRegistry) execute(ctx context.Context, tool types.Tool, args json.R
 			result.Error = execErr.Error()
 		}
 	}
+	if r.quoteGateway != nil && execErr == nil {
+		r.quoteGateway.remember(tool, result, true)
+	}
 
 	// Truncate large tool outputs to prevent context window poisoning. The
 	// limit is counted in runes to match TruncateToolOutput; comparing bytes
 	// here would leave CJK output effectively uncapped.
 	if result != nil && utf8.RuneCountInString(result.Output) > maxOutput {
-		result.Output = TruncateToolOutput(result.Output, maxOutput)
+		if strings.Contains(result.Output, "RUN_JSON=") {
+			// RUN_JSON is a structured receipt consumed by the quote answer
+			// gate. Truncating it creates malformed JSON and can make the model
+			// appear to have evidence it does not actually possess; fail closed.
+			result.Success = false
+			result.Error = fmt.Sprintf("structured tool output exceeds %d-character limit", maxOutput)
+			result.Output = ""
+		} else {
+			result.Output = TruncateToolOutput(result.Output, maxOutput)
+		}
 	}
 	if utf8.RuneCountInString(result.Error) > maxOutput {
 		result.Error = TruncateToolOutput(result.Error, maxOutput)

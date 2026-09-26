@@ -110,7 +110,10 @@ func TestApplyImageUnderstandingImageFileRunsVLM(t *testing.T) {
 	fv := &fakeVLM{response: "a cat sitting on a mat"}
 	svc := &temporaryDocumentService{modelService: &fakeVLMModelService{model: fv}}
 	options := types.TemporaryDocumentCreateOptions{VLMModelID: "fake"}
-	content := svc.applyImageUnderstanding(context.Background(), "png", options, []byte("imgbytes"), nil, "")
+	content, err := svc.applyImageUnderstanding(context.Background(), "test-document", "png", options, []byte("imgbytes"), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(content, "a cat sitting on a mat") {
 		t.Fatalf("image understanding should inject VLM text, got %q", content)
 	}
@@ -126,7 +129,10 @@ func TestApplyImageUnderstandingImageOCRSufficientSkipsCaption(t *testing.T) {
 	}
 	svc := &temporaryDocumentService{modelService: &fakeVLMModelService{model: fv}}
 	options := types.TemporaryDocumentCreateOptions{VLMModelID: "fake"}
-	content := svc.applyImageUnderstanding(context.Background(), "png", options, []byte("imgbytes"), nil, "")
+	content, err := svc.applyImageUnderstanding(context.Background(), "test-document", "png", options, []byte("imgbytes"), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(content, "should-not-be-used") {
 		t.Fatalf("text-rich OCR must not trigger a caption fallback, got %q", content)
 	}
@@ -145,7 +151,10 @@ func TestApplyImageUnderstandingImageCaptionFallbackOnSparseOCR(t *testing.T) {
 	}
 	svc := &temporaryDocumentService{modelService: &fakeVLMModelService{model: fv}}
 	options := types.TemporaryDocumentCreateOptions{VLMModelID: "fake"}
-	content := svc.applyImageUnderstanding(context.Background(), "png", options, []byte("imgbytes"), nil, "")
+	content, err := svc.applyImageUnderstanding(context.Background(), "test-document", "png", options, []byte("imgbytes"), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(content, "a flowchart describing the login process") {
 		t.Fatalf("sparse OCR should fall back to a caption, got %q", content)
 	}
@@ -165,7 +174,10 @@ func TestApplyImageUnderstandingScannedDocumentNeverCaptions(t *testing.T) {
 	svc := &temporaryDocumentService{modelService: &fakeVLMModelService{model: fv}}
 	options := types.TemporaryDocumentCreateOptions{VLMModelID: "fake", ImageUnderstanding: true}
 	pages := [][]byte{[]byte("page-1"), []byte("page-2")}
-	content := svc.applyImageUnderstanding(context.Background(), "pdf", options, nil, pages, "![p](x)")
+	content, err := svc.applyImageUnderstanding(context.Background(), "test-document", "pdf", options, nil, pages, "![p](x)")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(content, "should-not-be-used") {
 		t.Fatalf("scanned documents must not use the caption fallback, got %q", content)
 	}
@@ -178,7 +190,7 @@ func TestApplyImageUnderstandingWithoutVLMModelIsNoop(t *testing.T) {
 	fv := &fakeVLM{}
 	svc := &temporaryDocumentService{modelService: &fakeVLMModelService{model: fv}}
 	options := types.TemporaryDocumentCreateOptions{}
-	if got := svc.applyImageUnderstanding(context.Background(), "png", options, []byte("x"), nil, ""); got != "" {
+	if got, err := svc.applyImageUnderstanding(context.Background(), "test-document", "png", options, []byte("x"), nil, ""); got != "" || err != nil {
 		t.Fatalf("no VLM model should be a no-op, got %q", got)
 	}
 	if fv.calls != 0 {
@@ -191,7 +203,7 @@ func TestApplyImageUnderstandingDocumentGatedByFlag(t *testing.T) {
 	svc := &temporaryDocumentService{modelService: &fakeVLMModelService{model: fv}}
 	options := types.TemporaryDocumentCreateOptions{VLMModelID: "fake", ImageUnderstanding: false}
 	pages := [][]byte{[]byte("page-1")}
-	if got := svc.applyImageUnderstanding(context.Background(), "pdf", options, nil, pages, "![p](x)"); got != "" {
+	if got, err := svc.applyImageUnderstanding(context.Background(), "test-document", "pdf", options, nil, pages, "![p](x)"); got != "" || err != nil {
 		t.Fatalf("OCR fallback must stay off when the switch is disabled, got %q", got)
 	}
 	if fv.calls != 0 {
@@ -204,7 +216,10 @@ func TestApplyImageUnderstandingScannedDocumentRunsOCR(t *testing.T) {
 	svc := &temporaryDocumentService{modelService: &fakeVLMModelService{model: fv}}
 	options := types.TemporaryDocumentCreateOptions{VLMModelID: "fake", ImageUnderstanding: true}
 	pages := [][]byte{[]byte("page-1")}
-	content := svc.applyImageUnderstanding(context.Background(), "pdf", options, nil, pages, "![p](x)")
+	content, err := svc.applyImageUnderstanding(context.Background(), "test-document", "pdf", options, nil, pages, "![p](x)")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(content, "第一页扫描文字内容") {
 		t.Fatalf("scanned document should get OCR text merged, got %q", content)
 	}
@@ -216,7 +231,7 @@ func TestApplyImageUnderstandingHighTextDocumentSkipsOCR(t *testing.T) {
 	options := types.TemporaryDocumentCreateOptions{VLMModelID: "fake", ImageUnderstanding: true}
 	pages := [][]byte{[]byte("page-1")}
 	longText := strings.Repeat("这是一段已经解析出来的正文内容。", 40)
-	if got := svc.applyImageUnderstanding(context.Background(), "pdf", options, nil, pages, longText); got != "" {
+	if got, err := svc.applyImageUnderstanding(context.Background(), "test-document", "pdf", options, nil, pages, longText); got != "" || err != nil {
 		t.Fatalf("text-rich document should not trigger OCR, got a change")
 	}
 	if fv.calls != 0 {
@@ -245,7 +260,7 @@ func TestSelectTemporaryDocumentContentRanksRelevantLargeDocumentChunks(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	document := &types.TemporaryDocument{Content: "large", TokenCount: 18000, Chunks: types.JSON(raw)}
+	document := &types.TemporaryDocument{Content: strings.Repeat("普通材料说明", 6000), TokenCount: 18000, Chunks: types.JSON(raw)}
 	content, selected, total := selectTemporaryDocumentContent(document, "退款政策是什么？")
 	if !strings.Contains(content, "七天内可以退款") {
 		t.Fatalf("relevant chunk was not selected: %q", content)
@@ -261,7 +276,7 @@ func TestSelectTemporaryDocumentContentHonorsSharedPromptBudget(t *testing.T) {
 		chunks = append(chunks, types.TemporaryDocumentChunk{Seq: i, Content: "section", TokenCount: 1000})
 	}
 	raw, _ := json.Marshal(chunks)
-	document := &types.TemporaryDocument{Content: "complete", TokenCount: 10000, Chunks: types.JSON(raw)}
+	document := &types.TemporaryDocument{Content: strings.Repeat("背景内容", 5000), TokenCount: 10000, Chunks: types.JSON(raw)}
 	_, selected, total := selectTemporaryDocumentContentWithBudget(document, "", 2500)
 	if selected != 2 || total != 10 {
 		t.Fatalf("selected=%d total=%d, want 2/10 within a 2500-token share", selected, total)

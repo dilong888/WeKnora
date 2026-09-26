@@ -14,6 +14,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const engineeringQuoteAgentID = "a9a36c69-2104-44bf-809e-75800a28b7a7"
+
 // UploadTemporaryDocument accepts one multipart file and immediately returns
 // a session-scoped document ID. Parsing continues in the document worker.
 func (h *Handler) UploadTemporaryDocument(c *gin.Context) {
@@ -59,6 +61,7 @@ func (h *Handler) UploadTemporaryDocument(c *gin.Context) {
 		if resourceTenantID != 0 && resourceTenantID != c.GetUint64(types.TenantIDContextKey.String()) {
 			options.ParserEngine = ""
 		}
+		options.QuoteSnapshot = strings.TrimSpace(c.PostForm("agent_id")) == engineeringQuoteAgentID
 		if len(agent.Config.SupportedFileTypes) > 0 && !containsFileType(agent.Config.SupportedFileTypes, ext) {
 			c.Error(apperrors.NewBadRequestError("file type is not supported by this agent"))
 			return

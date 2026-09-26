@@ -233,12 +233,23 @@ func (t *MCPTool) Execute(ctx context.Context, args json.RawMessage) (*types.Too
 				if meta.ApprovalCtx != nil {
 					freshCtx, freshCancel := context.WithTimeout(meta.ApprovalCtx, t.callToolTimeout(meta.ExecTimeout))
 					defer freshCancel()
+					gateway := ctx.Value(quoteGatewayKey{})
 					ctx = freshCtx
+					if gateway != nil {
+						ctx = WithToolExecContext(context.WithValue(ctx, quoteGatewayKey{}, gateway), meta)
+					}
 				}
 			}
 		}
 	}
 
+	if quoteService(t) {
+		gateway, ok := ctx.Value(quoteGatewayKey{}).(*quoteGateway)
+		if !ok {
+			return nil, fmt.Errorf("quote execution scope unavailable")
+		}
+		return gateway.call(ctx, t, input)
+	}
 	isStdio := t.service.TransportType == types.MCPTransportStdio
 	meta, _ := ToolExecFromContext(ctx)
 	oauthSess := oauthSessionFromToolExec(ctx, meta).withAuthWaitTimeout(t.authWaitTimeoutSeconds)

@@ -104,6 +104,9 @@ type TemporaryDocumentCreateOptions struct {
 	// ImageUnderstanding turns on the VLM OCR fallback for image-only /
 	// scanned documents whose extracted text falls below a threshold.
 	ImageUnderstanding bool `json:"image_understanding,omitempty"`
+	// QuoteSnapshot enables the strict attachment→FactSnapshot pipeline only
+	// for the engineering quote Agent. Generic document uploads stay best-effort.
+	QuoteSnapshot bool `json:"quote_snapshot,omitempty"`
 	// OCRMaxPages overrides the global VLM OCR page cap for this document.
 	// 0 uses the global default (WEKNORA_CHAT_ATTACHMENT_OCR_MAX_PAGES).
 	OCRMaxPages int `json:"ocr_max_pages,omitempty"`

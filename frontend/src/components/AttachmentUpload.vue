@@ -57,6 +57,7 @@ const supportedTypes = ref([
 	'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.webp',
   // Audio
   '.mp3', '.wav', '.m4a', '.flac', '.ogg', '.aac',
+  '.dwg', '.dxf',
 ]);
 
 onMounted(async () => {

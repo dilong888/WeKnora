@@ -246,6 +246,10 @@ type CustomAgentConfig struct {
 	// only the finished ones. 0 falls back to the global default
 	// (WEKNORA_CHAT_ATTACHMENT_WAIT_TIMEOUT_SEC).
 	AttachmentParseWaitTimeoutSec int `yaml:"attachment_parse_wait_timeout_sec" json:"attachment_parse_wait_timeout_sec,omitempty"`
+	// AttachmentRequireAllReady keeps a chat turn from using a partial set of
+	// pre-uploaded attachments. When enabled, the turn waits until every
+	// attachment is ready and fails clearly if any attachment fails.
+	AttachmentRequireAllReady bool `yaml:"attachment_require_all_ready" json:"attachment_require_all_ready"`
 
 	// ===== Data Analysis Settings =====
 	// Whether to run the legacy in-pipeline DuckDB SQL data-analysis stage when

@@ -19,6 +19,8 @@ import (
 	"github.com/Tencent/WeKnora/internal/infrastructure/chunker"
 	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/models/api"
+	vlm "github.com/Tencent/WeKnora/internal/models/vlm"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
@@ -29,7 +31,7 @@ import (
 const (
 	temporaryDocumentDefaultTTL     = 24 * time.Hour
 	temporaryDocumentInlineTokens   = 12000
-	temporaryDocumentPromptBudget   = 12000
+	temporaryDocumentPromptBudget   = 6000
 	temporaryDocumentMaxPromptParts = 16
 	// defaultTemporaryDocumentImageOCRMaxPages caps how many page images a
 	// scanned / image-only document may send to the VLM, bounding OCR latency.
@@ -88,6 +90,7 @@ var temporaryDocumentExtensions = map[string]struct{}{
 	".md": {}, ".markdown": {}, ".txt": {}, ".csv": {}, ".json": {}, ".xml": {}, ".yaml": {}, ".yml": {}, ".log": {}, ".html": {},
 	".jpg": {}, ".jpeg": {}, ".png": {}, ".gif": {}, ".bmp": {}, ".tiff": {}, ".webp": {},
 	".mp3": {}, ".wav": {}, ".m4a": {}, ".flac": {}, ".ogg": {}, ".aac": {},
+	".dwg": {}, ".dxf": {},
 }
 
 var temporaryTextExtensions = map[string]struct{}{
@@ -149,7 +152,7 @@ func (s *temporaryDocumentService) Create(
 	fileSize int64,
 	reader io.Reader,
 	options types.TemporaryDocumentCreateOptions,
-) (*types.TemporaryDocument, error) {
+) (result *types.TemporaryDocument, err error) {
 	if tenantID == 0 || strings.TrimSpace(sessionID) == "" {
 		return nil, fmt.Errorf("invalid attachment scope")
 	}
@@ -184,6 +187,15 @@ func (s *temporaryDocumentService) Create(
 		fileSize = int64(len(data))
 	}
 
+	// Upload cancellation is honored while receiving bytes. Once the complete
+	// file is accepted, finish the short storage/record/queue handoff even if
+	// the browser disconnects; parsing still runs in the existing worker.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("attachment upload canceled: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
 	storageName := fmt.Sprintf("chat_attachment_%s%s", uuid.NewString()[:12], ext)
 	resourceRef, err := s.fileService.SaveBytes(ctx, data, tenantID, storageName, true)
 	if err != nil {
@@ -191,19 +203,38 @@ func (s *temporaryDocumentService) Create(
 	}
 	optionsJSON, _ := json.Marshal(options)
 	document := &types.TemporaryDocument{
-		TenantID: tenantID, SessionID: sessionID, ResourceRef: resourceRef,
+		ID: uuid.NewString(), TenantID: tenantID, SessionID: sessionID, ResourceRef: resourceRef,
 		FileName: baseName, FileType: ext, MimeType: strings.TrimSpace(mimeType), FileSize: fileSize,
 		Status: types.TemporaryDocumentStatusUploaded, ExpiresAt: time.Now().Add(temporaryDocumentTTL()),
 		ProcessingOptions: types.JSON(optionsJSON),
 	}
+	// A database write can commit and still return an error. Reconcile with a
+	// fresh bounded context so that failure never deletes a referenced file or
+	// leaves an accepted row advertising a parse task that was not scheduled.
+	defer func() {
+		if err == nil {
+			return
+		}
+		recoveryCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		stored, cleanupErr := s.repo.GetByID(recoveryCtx, tenantID, document.ID)
+		if cleanupErr == nil {
+			if stored == nil {
+				cleanupErr = s.fileService.DeleteFile(recoveryCtx, resourceRef)
+			} else {
+				cleanupErr = s.repo.MarkFailed(recoveryCtx, tenantID, document.ID, err.Error())
+			}
+		}
+		if cleanupErr != nil {
+			logger.Errorf(recoveryCtx, "attachment handoff recovery failed: document_id=%s err=%v", document.ID, cleanupErr)
+			err = fmt.Errorf("%w; attachment recovery failed: %v", err, cleanupErr)
+		}
+	}()
 	if err := s.repo.Create(ctx, document); err != nil {
-		_ = s.fileService.DeleteFile(ctx, resourceRef)
 		return nil, fmt.Errorf("create attachment record: %w", err)
 	}
 	if s.resourceCatalog != nil {
 		if err := s.resourceCatalog.Bind(ctx, resourceRef, types.ResourceOwnerTemporaryDocument, document.ID, types.ResourceRelationSourceFile); err != nil {
-			_ = s.repo.DeleteScoped(ctx, tenantID, sessionID, document.ID)
-			_ = s.fileService.DeleteFile(ctx, resourceRef)
 			return nil, fmt.Errorf("bind attachment resource: %w", err)
 		}
 	}
@@ -213,7 +244,6 @@ func (s *temporaryDocumentService) Create(
 		asynq.NewTask(types.TypeTemporaryDocumentProcess, payload),
 		asynq.Queue(queue), asynq.MaxRetry(2), asynq.Timeout(10*time.Minute),
 	); err != nil {
-		_ = s.repo.MarkFailed(ctx, tenantID, document.ID, "failed to schedule document parsing")
 		document.Status = types.TemporaryDocumentStatusFailed
 		document.ErrorMessage = "failed to schedule document parsing"
 		return document, fmt.Errorf("schedule attachment parsing: %w", err)
@@ -476,7 +506,20 @@ func (s *temporaryDocumentService) parse(ctx context.Context, document *types.Te
 	if options.OCRMaxPages > 0 {
 		maxOCRPages = options.OCRMaxPages
 	}
-	pageImages := collectImageBytes(result.ImageRefs, maxOCRPages)
+	// QuoteSnapshot must inspect every page referenced by the parsed Markdown,
+	// but docreader's ImageRefs also contain internal previews/thumbnails that
+	// are not document pages. Keep the Markdown↔ImageRef mapping until the
+	// authoritative quote page set is assembled; passing all raw resources
+	// makes quote-vision compare different page sets and falsely fail recall.
+	var pageImages [][]byte
+	if options.QuoteSnapshot && isEngineeringDrawingExt(ext) {
+		pageImages, err = collectQuotePageImageBytes(result.MarkdownContent, result.ImageRefs)
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("quote page image recall: %w", err)
+		}
+	} else {
+		pageImages = collectImageBytes(result.ImageRefs, maxOCRPages)
+	}
 	images := make([]types.TemporaryDocumentImage, 0)
 	if s.imageResolver != nil {
 		updated, stored, resolveErr := s.imageResolver.ResolveAndStore(
@@ -494,6 +537,22 @@ func (s *temporaryDocumentService) parse(ctx context.Context, document *types.Te
 			}
 		}
 	}
+	// 06-02：docreader 页面图只有 resource:// 链接、无内联字节；用解析后的 ServingURL
+	// 还原页面字节，供工程图纸的结构化抽取使用（也补上扫描页 OCR 的字节缺口）。
+	if len(pageImages) == 0 && len(images) > 0 && api.LocalImageResolver != nil {
+		resolved := make([][]byte, 0, len(images))
+		for _, im := range images {
+			if b, ok := api.LocalImageResolver(im.URL); ok && len(b) > 0 {
+				resolved = append(resolved, b)
+			}
+		}
+		if len(resolved) > 0 {
+			pageImages = resolved
+			if maxOCRPages > 0 && len(pageImages) > maxOCRPages {
+				pageImages = pageImages[:maxOCRPages]
+			}
+		}
+	}
 	metadata := result.Metadata
 	if metadata == nil {
 		metadata = make(map[string]string)
@@ -505,11 +564,56 @@ func (s *temporaryDocumentService) parse(ctx context.Context, document *types.Te
 		}
 	}
 	content := result.MarkdownContent
-	if enriched := s.applyImageUnderstanding(ctx, ext, options, data, pageImages, content); enriched != "" {
+	if options.QuoteSnapshot && (isQuoteSnapshotTextExt(ext) || (isEngineeringDrawingExt(ext) && len(pageImages) == 0)) {
+		enriched, snapshotErr := s.materializeQuoteSnapshot(ctx, document.ID, pageImages, content)
+		if snapshotErr != nil {
+			return "", images, metadata, fmt.Errorf("quote snapshot pipeline: %w", snapshotErr)
+		}
+		content = enriched
+		metadata["image_understanding"] = "quote_snapshot"
+	} else if enriched, understandErr := s.applyImageUnderstanding(ctx, document.ID, ext, options, data, pageImages, content); understandErr != nil {
+		return "", images, metadata, fmt.Errorf("image understanding: %w", understandErr)
+	} else if enriched != "" {
 		content = enriched
 		metadata["image_understanding"] = "vlm"
 	}
 	return content, images, metadata, nil
+}
+
+func (s *temporaryDocumentService) materializeQuoteSnapshot(
+	ctx context.Context, attachmentID string, images [][]byte, content string,
+) (string, error) {
+	expectedImages := countMarkdownImages(content)
+	if expectedImages > len(images) {
+		return "", fmt.Errorf("quote extraction image recall incomplete: expected %d images, resolved %d", expectedImages, len(images))
+	}
+	res, err := vlm.ExtractBOM(ctx, images, content)
+	if err != nil {
+		return "", fmt.Errorf("quote extraction: %w", err)
+	}
+	if strings.TrimSpace(res.Facts) == "" {
+		return "", fmt.Errorf("quote extraction returned no facts")
+	}
+	var extracted struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(res.Facts), &extracted); err != nil {
+		return "", fmt.Errorf("quote extraction facts: %w", err)
+	}
+	if err := vlm.MaterializeSnapshot(ctx, attachmentID, res.Facts); err != nil {
+		return "", err
+	}
+	head := []string{fmt.Sprintf("<quote_attachment id=%q/>", attachmentID)}
+	if len(extracted.Items) == 0 {
+		head = append(head, "[当前提取未识别出独立报价对象；识别证据已保留，需核对覆盖，不能据此断言原图缺少对象或规格]")
+	}
+	if strings.TrimSpace(res.Bom) != "" {
+		head = append(head, res.Bom)
+	}
+	if strings.TrimSpace(content) != "" {
+		head = append(head, content)
+	}
+	return strings.Join(head, "\n\n"), nil
 }
 
 // applyImageUnderstanding uses the configured VLM to turn image content into
@@ -519,43 +623,57 @@ func (s *temporaryDocumentService) parse(ctx context.Context, document *types.Te
 // to a caption). This only kicks in when the parsed content is text-poor, i.e.
 // no dedicated OCR engine already ran. Image-only / scanned documents get an
 // OCR-only pass, gated by the agent opt-in and the low-text threshold to keep
-// latency predictable. Returns the enriched content, or "" to keep the original
-// content unchanged.
+// latency predictable. A configured VLM failure is returned to the attachment
+// processor; partial image extraction must not look like a successful parse.
 func (s *temporaryDocumentService) applyImageUnderstanding(
 	ctx context.Context,
+	attachmentID string,
 	ext string,
 	options types.TemporaryDocumentCreateOptions,
 	fileData []byte,
 	pageImages [][]byte,
 	content string,
-) string {
+) (string, error) {
 	if options.VLMModelID == "" {
-		return ""
+		return "", nil
 	}
 	lowText := approxTextContentRunes(content) < temporaryDocumentLowTextRunes
 	var extracted string
+	var err error
 	switch {
 	case docparser.IsImageFormat(ext):
 		// A dedicated OCR parser engine may already have produced text; only
 		// fall back to the VLM when the parsed content is text-poor. OCR runs
 		// first and a caption is generated only if OCR comes back sparse.
 		if !lowText || len(fileData) == 0 {
-			return ""
+			return "", nil
 		}
-		extracted = s.understandImagesWithVLM(ctx, options.VLMModelID, [][]byte{fileData}, false, true)
-	case options.ImageUnderstanding && lowText && len(pageImages) > 0:
-		extracted = s.understandImagesWithVLM(ctx, options.VLMModelID, pageImages, true, false)
+		extracted, err = s.understandImagesWithVLM(ctx, attachmentID, options.VLMModelID, [][]byte{fileData}, false, true, isEngineeringDrawingExt(ext), content, options.QuoteSnapshot && isQuoteSnapshotTextExt(ext))
+	case options.ImageUnderstanding && len(pageImages) > 0 && (lowText || isEngineeringDrawingExt(ext)):
+		if isEngineeringDrawingExt(ext) && countMarkdownImages(content) > len(pageImages) {
+			return "", fmt.Errorf("image recall incomplete: expected %d images, resolved %d", countMarkdownImages(content), len(pageImages))
+		}
+		extracted, err = s.understandImagesWithVLM(ctx, attachmentID, options.VLMModelID, pageImages, true, false, isEngineeringDrawingExt(ext), content, options.QuoteSnapshot && (isQuoteSnapshotTextExt(ext) || isEngineeringDrawingExt(ext)))
 	default:
-		return ""
+		return "", nil
+	}
+	if err != nil {
+		return "", err
 	}
 	extracted = strings.TrimSpace(extracted)
 	if extracted == "" {
-		return ""
+		if options.QuoteSnapshot && isQuoteSnapshotTextExt(ext) {
+			return "", fmt.Errorf("VLM returned empty extraction")
+		}
+		return "", nil
 	}
 	if strings.TrimSpace(content) == "" {
-		return extracted
+		return extracted, nil
 	}
-	return content + "\n\n" + extracted
+	if isEngineeringDrawingExt(ext) {
+		return extracted + "\n\n" + content, nil
+	}
+	return content + "\n\n" + extracted, nil
 }
 
 // understandImagesWithVLM runs an OCR-first cascade over the given image bytes
@@ -564,15 +682,15 @@ func (s *temporaryDocumentService) applyImageUnderstanding(
 // yield is too sparse to be useful (below temporaryDocumentOCRSufficientRunes).
 // This mirrors RAGFlow's OCR>VLM cascade: text-bearing images are served by OCR
 // alone in a single round-trip, while diagrams/photos/icons — where OCR finds
-// little — get a semantic caption instead. Errors on individual images are
-// logged and skipped; the combined extracted text is returned best-effort.
+// little — get a semantic caption instead. Any image failure is returned to the
+// attachment processor; partial image results must never be a successful parse.
 func (s *temporaryDocumentService) understandImagesWithVLM(
-	ctx context.Context, vlmModelID string, images [][]byte, scanned, captionFallback bool,
-) string {
+	ctx context.Context, attachmentID, vlmModelID string, images [][]byte, scanned, captionFallback, engineering bool, ocrText string, materializeSnapshot bool,
+) (string, error) {
 	model, err := s.modelService.GetVLMModel(ctx, vlmModelID)
 	if err != nil {
 		logger.Warnf(ctx, "temporary document VLM model load failed: %v", err)
-		return ""
+		return "", err
 	}
 	ocrPrompt := vlmOCRPrompt
 	if scanned {
@@ -583,29 +701,39 @@ func (s *temporaryDocumentService) understandImagesWithVLM(
 	// full sequential latency of one VLM round-trip per page. Results are
 	// collected per index and re-assembled in page order afterwards.
 	ocrResults := make([]string, len(images))
+	ocrErrors := make([]error, len(images))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, temporaryDocumentOCRConcurrency())
 	acquire := func() { sem <- struct{}{} }
 	release := func() { <-sem }
 
-	for idx, img := range images {
-		if len(img) == 0 {
-			continue
-		}
-		wg.Add(1)
-		acquire()
-		go func(idx int, img []byte) {
-			defer wg.Done()
-			defer release()
-			ocrText, ocrErr := model.Predict(ctx, [][]byte{img}, ocrPrompt)
-			if ocrErr != nil {
-				logger.Warnf(ctx, "temporary document VLM OCR failed on image %d: %v", idx, ocrErr)
-				return
+	if !engineering {
+		for idx, img := range images {
+			if len(img) == 0 {
+				continue
 			}
-			ocrResults[idx] = sanitizeOCRText(ocrText)
-		}(idx, img)
+			wg.Add(1)
+			acquire()
+			go func(idx int, img []byte) {
+				defer wg.Done()
+				defer release()
+				ocrText, ocrErr := model.Predict(ctx, [][]byte{img}, ocrPrompt)
+				if ocrErr != nil {
+					ocrErrors[idx] = ocrErr
+					logger.Warnf(ctx, "temporary document VLM OCR failed on image %d: %v", idx, ocrErr)
+					return
+				}
+				ocrResults[idx] = sanitizeOCRText(ocrText)
+			}(idx, img)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+
+	for idx, ocrErr := range ocrErrors {
+		if ocrErr != nil {
+			return "", fmt.Errorf("VLM image %d failed: %w", idx, ocrErr)
+		}
+	}
 
 	parts := make([]string, 0, len(images)+1)
 	ocrRunes := 0
@@ -613,6 +741,40 @@ func (s *temporaryDocumentService) understandImagesWithVLM(
 		if t != "" {
 			parts = append(parts, t)
 			ocrRunes += len([]rune(t))
+		}
+	}
+
+	// 06-03：工程图纸/BOM 附件的逐页结构化抽取已外置到独立服务 quote-vision
+	// （快速检修点）：app 只做一次性转发，改提示词/解析不再重建 app。
+	if engineering {
+		res, err := vlm.ExtractBOM(ctx, images, ocrText)
+		if err != nil {
+			logger.Warnf(ctx, "quote-vision extraction failed: %v", err)
+			if materializeSnapshot {
+				return "", err
+			}
+		} else {
+			head := make([]string, 0, 2)
+			if materializeSnapshot {
+				factsText := strings.TrimSpace(res.Facts)
+				if materializeErr := vlm.MaterializeSnapshot(ctx, attachmentID, factsText); materializeErr != nil {
+					return "", fmt.Errorf("quote snapshot materialization: %w", materializeErr)
+				}
+				head = append(head, fmt.Sprintf("<quote_attachment id=%q/>", attachmentID))
+				if itemCount, _ := vlm.FactItemCount(factsText); itemCount == 0 {
+					head = append(head, "[当前提取未识别出独立报价对象；识别证据已保留，需核对覆盖，不能据此断言原图缺少对象或规格]")
+				}
+			}
+			if res.Bom != "" {
+				head = append(head, res.Bom)
+				logger.Infof(ctx, "quote-vision BOM merged: %d bytes", len(res.Bom))
+			}
+			parts = append(head, parts...)
+		}
+		if !materializeSnapshot {
+			if markErr := vlm.MarkEvidenceOnly(ctx, attachmentID); markErr != nil {
+				logger.Warnf(ctx, "quote evidence status update failed: attachment_id=%s err=%v", attachmentID, markErr)
+			}
 		}
 	}
 
@@ -624,31 +786,118 @@ func (s *temporaryDocumentService) understandImagesWithVLM(
 		c, capErr := model.Predict(ctx, [][]byte{images[0]}, buildVLMCaptionPrompt(ctx, types.VLMConfig{}))
 		if capErr != nil {
 			logger.Warnf(ctx, "temporary document VLM caption failed: %v", capErr)
+			return "", capErr
 		} else if caption := strings.TrimSpace(c); caption != "" {
 			parts = append([]string{caption}, parts...)
+		} else {
+			return "", fmt.Errorf("VLM returned empty caption")
 		}
 	}
 
-	return strings.Join(parts, "\n\n")
+	return strings.Join(parts, "\n\n"), nil
 }
 
-// collectImageBytes gathers inline image bytes from parsed image refs, up to a
-// cap, for the VLM OCR fallback. Refs without inline data are skipped.
+func (s *temporaryDocumentService) callQuoteVision(ctx context.Context, images [][]byte, ocrText string) (vlm.ExtractResult, error) {
+	return vlm.ExtractBOM(ctx, images, ocrText)
+}
+
+func imageRefBytes(ref types.ImageRef) []byte {
+	data := ref.ImageData
+	// ODL/document-reader refs commonly carry only resource:// handles.
+	// Resolve those handles inside WeKnora before any VLM or external call;
+	// never send the opaque resource URL to a remote model.
+	if len(data) == 0 && api.LocalImageResolver != nil && strings.TrimSpace(ref.OriginalRef) != "" {
+		if resolved, ok := api.LocalImageResolver(ref.OriginalRef); ok {
+			data = resolved
+		}
+	}
+	return data
+}
+
 func collectImageBytes(refs []types.ImageRef, limit int) [][]byte {
 	if limit <= 0 {
 		return nil
 	}
+	if limit > len(refs) {
+		limit = len(refs)
+	}
 	out := make([][]byte, 0, limit)
 	for _, ref := range refs {
-		if len(ref.ImageData) == 0 {
-			continue
+		if data := imageRefBytes(ref); len(data) > 0 {
+			out = append(out, data)
 		}
-		out = append(out, ref.ImageData)
 		if len(out) >= limit {
 			break
 		}
 	}
 	return out
+}
+
+var markdownImageRefPattern = regexp.MustCompile(`!\[[^\]]*\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)`)
+
+func markdownImageRefs(markdown string) []string {
+	seen := make(map[string]struct{})
+	refs := make([]string, 0)
+	for _, match := range markdownImageRefPattern.FindAllStringSubmatch(markdown, -1) {
+		if len(match) < 2 {
+			continue
+		}
+		ref := strings.Trim(strings.TrimSpace(match[1]), "<>")
+		if ref == "" {
+			continue
+		}
+		if _, exists := seen[ref]; exists {
+			continue
+		}
+		seen[ref] = struct{}{}
+		refs = append(refs, ref)
+	}
+	return refs
+}
+
+// Share a small storage-read limit across concurrent attachments.
+var quoteImageReadSlots = make(chan struct{}, 8)
+
+func collectQuotePageImageBytes(markdown string, imageRefs []types.ImageRef) ([][]byte, error) {
+	required := markdownImageRefs(markdown)
+	byRef := make(map[string]types.ImageRef, len(imageRefs))
+	for _, image := range imageRefs {
+		ref := strings.Trim(strings.TrimSpace(image.OriginalRef), "<>")
+		if ref == "" {
+			continue
+		}
+		if _, exists := byRef[ref]; exists {
+			return nil, fmt.Errorf("duplicate document image reference %q", ref)
+		}
+		byRef[ref] = image
+	}
+	for _, ref := range required {
+		if _, exists := byRef[ref]; !exists {
+			return nil, fmt.Errorf("referenced document image %q is unavailable", ref)
+		}
+	}
+	pages := make([][]byte, len(required))
+	var reads sync.WaitGroup
+	for index, ref := range required {
+		quoteImageReadSlots <- struct{}{}
+		reads.Add(1)
+		go func(index int, image types.ImageRef) {
+			defer reads.Done()
+			defer func() { <-quoteImageReadSlots }()
+			pages[index] = imageRefBytes(image)
+		}(index, byRef[ref])
+	}
+	reads.Wait()
+	for index, data := range pages {
+		if len(data) == 0 {
+			return nil, fmt.Errorf("referenced document image %q has no readable bytes", required[index])
+		}
+	}
+	return pages, nil
+}
+
+func countMarkdownImages(markdown string) int {
+	return len(markdownImageRefs(markdown))
 }
 
 // approxTextContentRunes counts the runes of real text in markdown, ignoring
@@ -658,16 +907,59 @@ func approxTextContentRunes(md string) int {
 	return len([]rune(strings.TrimSpace(stripped)))
 }
 
+func isStructuredQuoteTable(fileType string) bool {
+	switch strings.ToLower(strings.TrimSpace(fileType)) {
+	case ".xls", ".xlsx", ".csv":
+		return true
+	default:
+		return false
+	}
+}
+
+func temporaryDocumentPromptBudgets(documents []*types.TemporaryDocument) map[string]int {
+	budgets := make(map[string]int, len(documents))
+	if len(documents) == 0 {
+		return budgets
+	}
+	tables := 0
+	for _, document := range documents {
+		if isStructuredQuoteTable(document.FileType) {
+			tables++
+		}
+	}
+	others := len(documents) - tables
+	tablePool := temporaryDocumentPromptBudget
+	if tables == 0 {
+		tablePool = 0
+	} else if others > 0 {
+		tablePool = temporaryDocumentPromptBudget * 3 / 5
+	}
+	otherPool := temporaryDocumentPromptBudget - tablePool
+	for _, document := range documents {
+		if isStructuredQuoteTable(document.FileType) {
+			budgets[document.ID] = tablePool / tables
+		} else if others > 0 {
+			budgets[document.ID] = otherPool / others
+		}
+	}
+	return budgets
+}
+
+func temporaryDocumentPromptChunkCounts(raw types.JSON, selected, total int) (int, int) {
+	var options types.TemporaryDocumentCreateOptions
+	if json.Unmarshal(raw, &options) == nil && options.QuoteSnapshot {
+		return 0, 0 // retrieval implementation counts are not facts about PDF pages or products
+	}
+	return selected, total
+}
+
 func (s *temporaryDocumentService) ResolveForPrompt(ctx context.Context, tenantID uint64, sessionID string, documentIDs []string, query string) (*types.TemporaryDocumentPromptResult, error) {
 	result := &types.TemporaryDocumentPromptResult{}
 	if len(documentIDs) > types.MaxTemporaryAttachmentsPerMessage {
 		return nil, fmt.Errorf("a message can use at most %d attachments", types.MaxTemporaryAttachmentsPerMessage)
 	}
-	perDocumentBudget := temporaryDocumentPromptBudget
-	if len(documentIDs) > 0 {
-		perDocumentBudget = temporaryDocumentPromptBudget / len(documentIDs)
-	}
 	seen := make(map[string]struct{}, len(documentIDs))
+	documents := make([]*types.TemporaryDocument, 0, len(documentIDs))
 	for _, documentID := range documentIDs {
 		if _, duplicate := seen[documentID]; duplicate {
 			continue
@@ -686,12 +978,17 @@ func (s *temporaryDocumentService) ResolveForPrompt(ctx context.Context, tenantI
 			}
 			return nil, fmt.Errorf("attachment %s is still being processed", document.FileName)
 		}
-		content, selected, total := selectTemporaryDocumentContentWithBudget(document, query, perDocumentBudget)
+		documents = append(documents, document)
+	}
+	budgets := temporaryDocumentPromptBudgets(documents)
+	for _, document := range documents {
+		content, selected, total := selectTemporaryDocumentContentWithBudget(document, query, budgets[document.ID])
+		promptSelected, promptTotal := temporaryDocumentPromptChunkCounts(document.ProcessingOptions, selected, total)
 		result.Attachments = append(result.Attachments, types.MessageAttachment{
 			ID: document.ID, URL: document.ResourceRef, FileName: document.FileName,
 			FileType: document.FileType, FileSize: document.FileSize, Content: content,
 			ContentMode: map[bool]string{true: "full", false: "selected_chunks"}[selected == total],
-			TokenCount:  document.TokenCount, SelectedChunks: selected, TotalChunks: total,
+			TokenCount:  document.TokenCount, SelectedChunks: promptSelected, TotalChunks: promptTotal,
 		})
 		// Image-type attachments always expose their image so vision models can
 		// see it directly; text documents only attach extracted images when the
@@ -711,14 +1008,31 @@ func selectTemporaryDocumentContent(document *types.TemporaryDocument, query str
 	return selectTemporaryDocumentContentWithBudget(document, query, temporaryDocumentPromptBudget)
 }
 
+func limitTemporaryDocumentContent(content string, budget int) string {
+	if budget <= 0 {
+		return ""
+	}
+	for count := chunker.ApproxTokenCount(content, chunker.DetectLanguage(content)); count > budget; {
+		runes := []rune(content)
+		content = string(runes[:len(runes)*budget/count])
+		count = chunker.ApproxTokenCount(content, chunker.DetectLanguage(content))
+	}
+	return content
+}
+
 func selectTemporaryDocumentContentWithBudget(document *types.TemporaryDocument, query string, budget int) (string, int, int) {
 	var chunks []types.TemporaryDocumentChunk
 	_ = json.Unmarshal(document.Chunks, &chunks)
 	if budget <= 0 {
-		budget = temporaryDocumentPromptBudget
+		return "", 0, max(1, len(chunks))
 	}
-	if len(chunks) == 0 || (document.TokenCount <= temporaryDocumentInlineTokens && document.TokenCount <= budget) {
-		return document.Content, len(chunks), len(chunks)
+	contentTokens := chunker.ApproxTokenCount(document.Content, chunker.DetectLanguage(document.Content))
+	if len(chunks) == 0 || (contentTokens <= temporaryDocumentInlineTokens && contentTokens <= budget) {
+		content := limitTemporaryDocumentContent(document.Content, budget)
+		if content != document.Content {
+			return content, 0, max(1, len(chunks))
+		}
+		return content, len(chunks), len(chunks)
 	}
 	terms := temporaryDocumentQueryTerms(query)
 	type rankedChunk struct {
@@ -764,7 +1078,12 @@ func selectTemporaryDocumentContentWithBudget(document *types.TemporaryDocument,
 		}
 		builder.WriteString(strings.TrimSpace(part.Content))
 	}
-	return builder.String(), len(selected), len(chunks)
+	content := limitTemporaryDocumentContent(builder.String(), budget)
+	selectedCount := len(selected)
+	if content != builder.String() && selectedCount == len(chunks) {
+		selectedCount-- // a clipped chunk is not a fully included chunk
+	}
+	return content, selectedCount, len(chunks)
 }
 
 // temporarySaveFileService makes images extracted from an expiring chat
@@ -836,4 +1155,27 @@ func (s *temporaryDocumentService) CleanupExpired(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+// isEngineeringDrawingExt 判断附件是否为工程图纸类文件（06-02）。
+func isEngineeringDrawingExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".dwg", ".dxf", ".pdf":
+		return true
+	default:
+		return false
+	}
+}
+
+func isQuoteSnapshotTextExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".xls", ".xlsx", ".csv":
+		return true
+	default:
+		return false
+	}
+}
+
+func isQuoteSnapshotExt(ext string) bool {
+	return isEngineeringDrawingExt(ext) || isQuoteSnapshotTextExt(ext)
 }
